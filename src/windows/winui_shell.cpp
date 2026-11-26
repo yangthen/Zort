@@ -1,0 +1,855 @@
+#include "windows/winui_shell.h"
+#include "windows/files.h"
+#include "windows/workspace_items.h"
+
+#include <unknwn.h>
+#undef GetCurrentTime
+
+#include <winrt/Microsoft.UI.Composition.h>
+#include <winrt/Microsoft.UI.Content.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+#include <winrt/Microsoft.UI.Dispatching.Interop.h>
+#include <winrt/Microsoft.UI.Interop.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.Text.h>
+
+#include <algorithm>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace zort {
+namespace {
+
+using namespace winrt;
+using namespace winrt::Microsoft::UI;
+using namespace winrt::Microsoft::UI::Xaml;
+using namespace winrt::Microsoft::UI::Xaml::Controls;
+using namespace winrt::Microsoft::UI::Xaml::Controls::Primitives;
+
+std::span<const ChromeItem> menu_choices(UINT id) {
+    static constexpr ChromeItem colors[]{
+        {red_text, L"石榴红", L""}, {blue_text, L"靛蓝", L""}, {green_text, L"松绿", L""}};
+    static constexpr ChromeItem alignment[]{
+        {align_left, L"左对齐", L"\ue8e4"}, {align_center, L"居中", L"\ue8e3"}, {align_right, L"右对齐", L"\ue8e2"}};
+    static constexpr ChromeItem tables[]{
+        {table_two, L"2 列 × 2 行", L""}, {table_three, L"3 列 × 2 行", L""}, {table_four, L"4 列 × 2 行", L""}};
+    static constexpr ChromeItem dates[]{
+        {date_only, L"今天", L""}, {date_time, L"日期和时间", L""}};
+    static constexpr ChromeItem emoji[]{
+        {emoji_smile, L"🙂 微笑", L""}, {emoji_check, L"✅ 完成", L""},
+        {emoji_idea, L"💡 灵感", L""}, {emoji_star, L"⭐ 星标", L""}};
+    switch (id) {
+    case choose_paragraph: return std::span{block_items}.first(7);
+    case choose_color: return colors;
+    case choose_alignment: return alignment;
+    case choose_table: return tables;
+    case choose_date: return dates;
+    case choose_emoji: return emoji;
+    default: return {};
+    }
+}
+
+FontIcon icon(const wchar_t* glyph, double size = 16) {
+    FontIcon element;
+    element.FontFamily(Media::FontFamily{L"Segoe MDL2 Assets"});
+    element.Glyph(glyph);
+    element.FontSize(size);
+    return element;
+}
+
+IconElement command_icon(const ChromeItem& item) {
+    std::wstring_view path;
+    switch (item.command) {
+    case strike_text: return icon(L"\uede0");
+    case ordered_list:
+        path = L"M0,2 L3,0 V6 H2 V2 L0,3 Z M6,1 H16 V2.3 H6 Z M6,5 H16 V6.3 H6 Z "
+               L"M0,9 H4 V12 L1.5,14 H4 V15.3 H0 V13.5 L2.7,11.3 V10.3 H0 Z M6,11 H16 V12.3 H6 Z M6,15 H16 V16 H6 Z";
+        break;
+    case outdent_list:
+        path = L"M0,1 H16 V2.3 H0 Z M0,14 H16 V15.3 H0 Z M9,5 H16 V6.3 H9 Z M9,10 H16 V11.3 H9 Z "
+               L"M1,8 L5,4 V7.3 H7 V8.7 H5 V12 Z";
+        break;
+    case indent_list:
+        path = L"M0,1 H16 V2.3 H0 Z M0,14 H16 V15.3 H0 Z M9,5 H16 V6.3 H9 Z M9,10 H16 V11.3 H9 Z "
+               L"M7,8 L3,4 V7.3 H1 V8.7 H3 V12 Z";
+        break;
+    case choose_table:
+        path = L"F0 M0,1 H16 V15 H0 Z M1.3,2.3 H14.7 V13.7 H1.3 Z M1,5 H15 V6.3 H1 Z M1,9.5 H15 V10.8 H1 Z M7.4,2 H8.7 V14 H7.4 Z";
+        break;
+    case insert_quote:
+        path = L"M0,7 L4,2 H6 L4,7 H6 V13 H0 Z M9,7 L13,2 H15 L13,7 H15 V13 H9 Z";
+        break;
+    case insert_rule:
+        path = L"M1,7 H15 V8.4 H1 Z";
+        break;
+    default: return icon(item.glyph);
+    }
+    std::wstring markup = L"<PathIcon xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'"
+                          L" Width='16' Height='16' Data='";
+    markup.append(path).append(L"'/>");
+    return Markup::XamlReader::Load(markup).as<PathIcon>();
+}
+
+TextBlock label(const wchar_t* text, double size = 14) {
+    TextBlock element;
+    element.Text(text);
+    element.FontSize(size);
+    element.VerticalAlignment(VerticalAlignment::Center);
+    return element;
+}
+
+StackPanel row(double spacing) {
+    StackPanel panel;
+    panel.Orientation(Orientation::Horizontal);
+    panel.Spacing(spacing);
+    return panel;
+}
+
+void set_pointer_feedback(const FrameworkElement& element, const wchar_t* over, const wchar_t* down) {
+    const auto resources = element.Resources();
+    resources.Insert(box_value(over), Media::SolidColorBrush{ColorHelper::FromArgb(255, 224, 215, 247)});
+    resources.Insert(box_value(down), Media::SolidColorBrush{ColorHelper::FromArgb(255, 208, 194, 241)});
+}
+
+void set_button_feedback(const Button& button) {
+    set_pointer_feedback(button, L"ButtonBackgroundPointerOver", L"ButtonBackgroundPressed");
+    button.Loaded([](const winrt::Windows::Foundation::IInspectable& sender, const RoutedEventArgs&) {
+        const auto control = sender.as<Button>();
+        if (Media::VisualTreeHelper::GetChildrenCount(control) == 0) return;
+        if (const auto presenter = Media::VisualTreeHelper::GetChild(control, 0).try_as<ContentPresenter>()) {
+            // Switch directly between the native button states instead of blending their backgrounds.
+            presenter.BackgroundTransition(nullptr);
+        }
+    });
+}
+
+Button tool_button(const ChromeItem& item) {
+    Button button;
+    set_button_feedback(button);
+    button.Width(item.width);
+    button.Height(34);
+    button.Padding({0, 0, 0, 0});
+    button.Background(Media::SolidColorBrush{ColorHelper::FromArgb(0, 0, 0, 0)});
+    button.BorderThickness({0, 0, 0, 0});
+    button.CornerRadius({6, 6, 6, 6});
+    if (*item.glyph) button.Content(command_icon(item));
+    Automation::AutomationProperties::SetName(button, item.label);
+    ToolTipService::SetToolTip(button, box_value(item.label));
+    return button;
+}
+
+Visibility visible(bool value) { return value ? Visibility::Visible : Visibility::Collapsed; }
+
+struct ShellApplication : ApplicationT<ShellApplication, Xaml::Markup::IXamlMetadataProvider> {
+    ShellApplication() : manager(Hosting::WindowsXamlManager::InitializeForCurrentThread()) {}
+
+    void initialize_controls() {
+        // TreeView and other WinUI controls resolve their templates through this provider.
+        provider = Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider{};
+        Resources().MergedDictionaries().Append(XamlControlsResources{});
+    }
+
+    Xaml::Markup::IXamlType GetXamlType(const winrt::Windows::UI::Xaml::Interop::TypeName& type) const {
+        return provider ? provider.GetXamlType(type) : nullptr;
+    }
+
+    Xaml::Markup::IXamlType GetXamlType(const hstring& name) const {
+        return provider ? provider.GetXamlType(name) : nullptr;
+    }
+
+    com_array<Xaml::Markup::XmlnsDefinition> GetXmlnsDefinitions() const {
+        return provider ? provider.GetXmlnsDefinitions() : com_array<Xaml::Markup::XmlnsDefinition>{};
+    }
+
+    Hosting::WindowsXamlManager manager;
+    Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider provider{nullptr};
+};
+
+struct Island {
+    Hosting::DesktopWindowXamlSource source{nullptr};
+    HWND window{};
+    RECT bounds{};
+
+    void initialize(WindowId owner) {
+        source = Hosting::DesktopWindowXamlSource{};
+        source.Initialize(owner);
+        window = GetWindowFromWindowId(source.SiteBridge().WindowId());
+    }
+
+    void resize(const RECT& next) {
+        if (EqualRect(&bounds, &next)) return;
+        const auto site = source.SiteBridge();
+        if (next.right <= next.left || next.bottom <= next.top) site.Hide();
+        else {
+            site.MoveAndResize({next.left, next.top, next.right - next.left, next.bottom - next.top});
+            site.Show();
+        }
+        bounds = next;
+    }
+
+    bool owns(HWND target) const { return window && (window == target || IsChild(window, target)); }
+
+    void close() {
+        window = nullptr;
+        if (source) {
+            source.Close();
+            source = nullptr;
+        }
+    }
+};
+
+void append_row(const Grid& grid, GridLength height) {
+    RowDefinition row;
+    row.Height(height);
+    grid.RowDefinitions().Append(row);
+}
+
+FrameworkElement node_content(const TreeViewNode& node) {
+    return node.Content().as<FrameworkElement>();
+}
+
+std::filesystem::path node_path(const TreeViewNode& node) {
+    return std::wstring{unbox_value<hstring>(node_content(node).Tag()).c_str()};
+}
+
+TreeViewNode make_node(const std::filesystem::path& path, bool directory) {
+    auto name = path.filename().wstring();
+    if (name.empty()) name = path.wstring();
+    const auto content = row(9);
+    content.Tag(box_value(hstring{path.native()}));
+    Automation::AutomationProperties::SetName(content, name);
+    auto glyph = icon(directory ? L"\ue8b7" : L"\ue8a5");
+    glyph.Foreground(Media::SolidColorBrush{ColorHelper::FromArgb(255, 97, 81, 152)});
+    content.Children().Append(glyph);
+    auto title = label(name.c_str(), 13);
+    title.TextTrimming(TextTrimming::CharacterEllipsis);
+    content.Children().Append(title);
+
+    TreeViewNode node;
+    node.Content(content);
+    node.HasUnrealizedChildren(directory);
+    return node;
+}
+
+}  // namespace
+
+struct WinUiShell::State {
+    explicit State(HWND window) : owner(window) {}
+
+    ~State() {
+        close();
+        if (dispatcher) dispatcher.ShutdownQueue();
+    }
+
+    void close() {
+        toolbar.close();
+        menu_bar.close();
+        sidebar.close();
+        scrollbar.close();
+        if (application && application->manager) {
+            application->manager.Close();
+            application->manager = nullptr;
+        }
+    }
+
+    void post(UINT id = 0) const {
+        if (toolbar.window) PostMessageW(owner, winui_command_message, id, 0);
+    }
+
+    MenuFlyoutItem action(const ChromeItem& item, bool from_insert) {
+        MenuFlyoutItem entry;
+        set_pointer_feedback(entry, L"MenuFlyoutItemBackgroundPointerOver", L"MenuFlyoutItemBackgroundPressed");
+        entry.Text(item.label);
+        if (*item.glyph) entry.Icon(command_icon(item));
+        entry.Click([this, id = item.command, from_insert](auto const&, auto const&) {
+            if (from_insert) insert_flyout.Hide();
+            post(id);
+        });
+        return entry;
+    }
+
+    MenuFlyout menu(std::span<const ChromeItem> choices, bool from_insert) {
+        MenuFlyout flyout;
+        flyout.ShouldConstrainToRootBounds(false);
+        for (const auto& item : choices) flyout.Items().Append(action(item, from_insert));
+        if (!from_insert) flyout.Closed([this](auto const&, auto const&) { post(); });
+        else flyout.Placement(FlyoutPlacementMode::Right);
+        return flyout;
+    }
+
+    void connect(const Button& button, UINT id, bool from_insert = false) {
+        const auto choices = menu_choices(id);
+        if (!choices.empty()) {
+            button.Flyout(menu(choices, from_insert));
+            return;
+        }
+        button.Click([this, id, from_insert](auto const&, auto const&) {
+            if (from_insert) insert_flyout.Hide();
+            post(id);
+        });
+    }
+
+    void rebuild_overflow(std::size_t first) {
+        const auto items = overflow.Items();
+        items.Clear();
+        for (std::size_t i = first; i < toolbar_items.size(); ++i) {
+            const auto& item = toolbar_items[i];
+            if (!item.command) {
+                if (items.Size() != 0) items.Append(MenuFlyoutSeparator{});
+                continue;
+            }
+            const auto choices = menu_choices(item.command);
+            if (choices.empty()) {
+                items.Append(action(item, false));
+                continue;
+            }
+            MenuFlyoutSubItem submenu;
+            set_pointer_feedback(submenu, L"MenuFlyoutSubItemBackgroundPointerOver", L"MenuFlyoutSubItemBackgroundPressed");
+            submenu.Text(item.label);
+            if (*item.glyph) submenu.Icon(command_icon(item));
+            for (const auto& choice : choices) submenu.Items().Append(action(choice, false));
+            items.Append(submenu);
+        }
+    }
+
+    void build_insert() {
+        insert_button = tool_button({insert_panel, L"插入", L"", 76});
+        insert_button.Background(Media::SolidColorBrush{ColorHelper::FromArgb(18, 89, 68, 170)});
+        insert_button.AccessKey(L"I");
+        const auto caption = row(7);
+        caption.Children().Append(icon(L"\ue710", 14));
+        caption.Children().Append(label(L"插入"));
+        insert_button.Content(caption);
+
+        StackPanel content;
+        content.Width(238);
+        content.Spacing(3);
+        content.XYFocusKeyboardNavigation(Xaml::Input::XYFocusKeyboardNavigationMode::Enabled);
+        for (std::size_t first : {std::size_t{0}, std::size_t{5}}) {
+            const auto group = row(4);
+            for (std::size_t i = first; i < first + 5; ++i) {
+                const auto& item = block_items[i];
+                const auto button = tool_button({item.command, item.label, L"", 44});
+                if (i < 7) button.Content(label(item.glyph));
+                else button.Content(command_icon(item));
+                connect(button, item.command, true);
+                group.Children().Append(button);
+            }
+            content.Children().Append(group);
+        }
+
+        auto section = label(L"插入内容", 12);
+        section.Margin({9, 10, 0, 3});
+        content.Children().Append(section);
+        for (const auto& item : insert_items) {
+            const auto button = tool_button({item.command, item.label, L"", 238});
+            button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            button.Padding({10, 0, 10, 0});
+            const auto entry = row(11);
+            auto glyph = command_icon(item);
+            glyph.Foreground(Media::SolidColorBrush{ColorHelper::FromArgb(255, 90, 70, 172)});
+            entry.Children().Append(glyph);
+            entry.Children().Append(label(item.label));
+            Grid layout;
+            layout.Children().Append(entry);
+            if (!menu_choices(item.command).empty()) {
+                auto chevron = icon(L"\ue76c", 10);
+                chevron.HorizontalAlignment(HorizontalAlignment::Right);
+                layout.Children().Append(chevron);
+            }
+            button.Content(layout);
+            connect(button, item.command, true);
+            content.Children().Append(button);
+        }
+
+        insert_scroll = ScrollViewer{};
+        insert_scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        insert_scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+        insert_scroll.Content(content);
+        insert_flyout = Flyout{};
+        insert_flyout.Content(insert_scroll);
+        insert_flyout.ShouldConstrainToRootBounds(false);
+        insert_flyout.Placement(FlyoutPlacementMode::BottomEdgeAlignedRight);
+        insert_flyout.Opening([this](auto const&, auto const&) { insert_open = true; });
+        insert_flyout.Closed([this](auto const&, auto const&) {
+            insert_open = false;
+            post();
+        });
+        insert_button.Flyout(insert_flyout);
+    }
+
+    void build() {
+        dispatcher = Dispatching::DispatcherQueueController::CreateOnCurrentThread();
+        application = make_self<ShellApplication>();
+        application->initialize_controls();
+        const auto id = GetWindowIdFromWindow(owner);
+        for (auto* island : {&toolbar, &menu_bar, &sidebar, &scrollbar}) {
+            island->initialize(id);
+            island->source.TakeFocusRequested([this](auto const&, auto const&) { post(); });
+        }
+        build_toolbar();
+        build_menu();
+        build_sidebar();
+        build_scrollbar();
+        build_forms();
+    }
+
+    Grid surface(BYTE r, BYTE g, BYTE b) {
+        Grid root;
+        root.Background(Media::SolidColorBrush{ColorHelper::FromArgb(255, r, g, b)});
+        root.RequestedTheme(ElementTheme::Light);
+        root.KeyDown([this](auto const&, const Xaml::Input::KeyRoutedEventArgs& args) {
+            using winrt::Windows::System::VirtualKey;
+            if (args.Key() == VirtualKey::F6 || args.Key() == VirtualKey::Escape) {
+                if (insert_open) insert_flyout.Hide();
+                post();
+                args.Handled(true);
+            }
+        });
+        return root;
+    }
+
+    void build_toolbar() {
+        const auto root = surface(253, 253, 255);
+        const auto strip = row(2);
+        strip.HorizontalAlignment(HorizontalAlignment::Right);
+        strip.VerticalAlignment(VerticalAlignment::Center);
+        strip.Margin({12, 0, 12, 0});
+        workspace = tool_button({toggle_sidebar, L"工作区", L"\ue8b7"});
+        connect(workspace, toggle_sidebar);
+        strip.Children().Append(workspace);
+        tools.reserve(toolbar_items.size());
+        for (const auto& item : toolbar_items) {
+            FrameworkElement tool{nullptr};
+            if (!item.command) {
+                Border divider;
+                divider.Width(1);
+                divider.Height(20);
+                divider.Margin({4, 0, 4, 0});
+                divider.VerticalAlignment(VerticalAlignment::Center);
+                divider.Background(Media::SolidColorBrush{ColorHelper::FromArgb(255, 224, 225, 233)});
+                tool = divider;
+            } else {
+                const auto button = tool_button(item);
+                if (item.command == choose_paragraph) {
+                    const auto caption = row(6);
+                    paragraph = label(L"正文", 13);
+                    caption.Children().Append(paragraph);
+                    caption.Children().Append(icon(L"\ue70d", 9));
+                    button.Content(caption);
+                }
+                connect(button, item.command);
+                tool = button;
+            }
+            strip.Children().Append(tool);
+            tools.push_back(tool);
+        }
+        const auto more = tool_button({more_tools, L"更多工具", L"\ue712"});
+        overflow = MenuFlyout{};
+        overflow.ShouldConstrainToRootBounds(false);
+        overflow.Closed([this](auto const&, auto const&) { post(); });
+        more.Flyout(overflow);
+        overflow_button = more;
+        strip.Children().Append(more);
+        build_insert();
+        insert_button.Margin({6, 0, 0, 0});
+        strip.Children().Append(insert_button);
+        root.Children().Append(strip);
+        toolbar.source.Content(root);
+    }
+
+    void build_menu() {
+        const auto root = surface(248, 249, 252);
+        const auto buttons = row(2);
+        buttons.Margin({8, 0, 0, 0});
+        buttons.VerticalAlignment(VerticalAlignment::Center);
+        file_button = tool_button({0, L"文件", L"", 54});
+        view_button = tool_button({0, L"视图", L"", 54});
+        for (const auto& button : {file_button, view_button}) button.Height(28);
+        file_button.Content(label(L"文件", 13));
+        view_button.Content(label(L"视图", 13));
+        file_button.AccessKey(L"F");
+        view_button.AccessKey(L"V");
+
+        MenuFlyout file;
+        file.ShouldConstrainToRootBounds(false);
+        file.Placement(FlyoutPlacementMode::BottomEdgeAlignedLeft);
+        const auto append = [&](UINT id, const wchar_t* text, const wchar_t* shortcut) {
+            auto item = action({id, text, L""}, false);
+            item.KeyboardAcceleratorTextOverride(shortcut);
+            file.Items().Append(item);
+        };
+        append(new_file, L"新建", L"Ctrl+N");
+        append(open_file, L"打开…", L"Ctrl+O");
+        append(open_folder, L"打开文件夹…", L"Ctrl+Shift+O");
+        append(refresh_folder, L"刷新工作区", L"");
+        file.Items().Append(MenuFlyoutSeparator{});
+        append(save_file, L"保存", L"Ctrl+S");
+        append(save_as, L"另存为…", L"Ctrl+Shift+S");
+        file.Items().Append(MenuFlyoutSeparator{});
+        append(exit_app, L"退出", L"");
+        file.Closed([this](auto const&, auto const&) { post(); });
+        file_button.Flyout(file);
+
+        MenuFlyout view;
+        view.ShouldConstrainToRootBounds(false);
+        view.Placement(FlyoutPlacementMode::BottomEdgeAlignedLeft);
+        source_view = ToggleMenuFlyoutItem{};
+        set_pointer_feedback(source_view, L"MenuFlyoutItemBackgroundPointerOver", L"MenuFlyoutItemBackgroundPressed");
+        source_view.Text(L"Markdown 源码");
+        source_view.KeyboardAcceleratorTextOverride(L"Ctrl+Shift+M");
+        source_view.Click([this](auto const&, auto const&) { post(toggle_view); });
+        workspace_view = ToggleMenuFlyoutItem{};
+        set_pointer_feedback(workspace_view, L"MenuFlyoutItemBackgroundPointerOver", L"MenuFlyoutItemBackgroundPressed");
+        workspace_view.Text(L"显示工作区");
+        workspace_view.KeyboardAcceleratorTextOverride(L"Ctrl+\\");
+        workspace_view.Click([this](auto const&, auto const&) { post(toggle_sidebar); });
+        view.Items().Append(source_view);
+        view.Items().Append(workspace_view);
+        view.Closed([this](auto const&, auto const&) { post(); });
+        view_button.Flyout(view);
+        buttons.Children().Append(file_button);
+        buttons.Children().Append(view_button);
+        root.Children().Append(buttons);
+        menu_bar.source.Content(root);
+    }
+
+    void build_sidebar() {
+        const auto root = surface(241, 243, 250);
+        append_row(root, {48, GridUnitType::Pixel});
+        append_row(root, {1, GridUnitType::Star});
+        append_row(root, {42, GridUnitType::Pixel});
+        auto header = label(L"工作区", 14);
+        header.Margin({16, 0, 0, 0});
+        header.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+        root.Children().Append(header);
+
+        tree = TreeView{};
+        tree.ItemTemplate(Markup::XamlReader::Load(
+            LR"(<DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+                    <TreeViewItem>
+                        <ContentPresenter Content="{Binding Content}"/>
+                    </TreeViewItem>
+                </DataTemplate>)").as<DataTemplate>());
+        tree.CanDragItems(false);
+        tree.CanReorderItems(false);
+        tree.AllowDrop(false);
+        tree.SelectionMode(TreeViewSelectionMode::Single);
+        tree.Margin({8, 0, 8, 0});
+        Automation::AutomationProperties::SetName(tree, L"工作区文件");
+        tree.Loaded([this](auto const&, auto const&) {
+            if (pending_selection) select_file(std::exchange(pending_selection, {}).value());
+        });
+        tree.Expanding([this](auto const&, TreeViewExpandingEventArgs const& args) { populate(args.Node()); });
+        tree.ItemInvoked([this](auto const&, TreeViewItemInvokedEventArgs const& args) {
+            auto node = args.InvokedItem().try_as<TreeViewNode>();
+            if (!node || node.HasUnrealizedChildren() || node.HasChildren()) return;
+            const auto path = node_path(node);
+            const auto attributes = GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+            requested_file = path;
+            PostMessageW(owner, winui_file_message, 0, 0);
+        });
+        Grid::SetRow(tree, 1);
+        root.Children().Append(tree);
+
+        folder_button = tool_button({open_folder, L"打开文件夹", L"", 146});
+        folder_button.Margin({13, 4, 13, 0});
+        folder_button.HorizontalAlignment(HorizontalAlignment::Left);
+        folder_button.VerticalAlignment(VerticalAlignment::Top);
+        folder_button.Background(Media::SolidColorBrush{ColorHelper::FromArgb(25, 89, 68, 170)});
+        const auto folder_caption = row(9);
+        folder_caption.Children().Append(icon(L"\ue8b7", 15));
+        folder_caption.Children().Append(label(L"打开文件夹", 13));
+        folder_button.Content(folder_caption);
+        connect(folder_button, open_folder);
+        Grid::SetRow(folder_button, 1);
+        root.Children().Append(folder_button);
+        tree.Visibility(Visibility::Collapsed);
+
+        Border footer;
+        footer.BorderThickness({0, 1, 0, 0});
+        footer.BorderBrush(Media::SolidColorBrush{ColorHelper::FromArgb(255, 222, 224, 237)});
+        footer.Margin({12, 0, 12, 0});
+        const auto plus = tool_button({new_file, L"新建笔记", L"\ue710"});
+        plus.HorizontalAlignment(HorizontalAlignment::Left);
+        plus.VerticalAlignment(VerticalAlignment::Center);
+        connect(plus, new_file);
+        footer.Child(plus);
+        Grid::SetRow(footer, 2);
+        root.Children().Append(footer);
+        sidebar.source.Content(root);
+    }
+
+    void populate(const TreeViewNode& node) {
+        if (!node.HasUnrealizedChildren()) return;
+        node.HasUnrealizedChildren(false);
+        for (const auto& entry : workspace_entries(node_path(node))) {
+            node.Children().Append(make_node(entry.path, entry.directory));
+        }
+    }
+
+    void select_file(const std::filesystem::path& relative) {
+        if (!tree.IsLoaded()) {
+            pending_selection = relative;
+            return;
+        }
+        const auto roots = tree.RootNodes();
+        TreeViewNode node = !relative.empty() && roots.Size() != 0 ? roots.GetAt(0) : nullptr;
+        for (const auto& part : relative) {
+            if (!node) break;
+            populate(node);
+            node.IsExpanded(true);
+            const auto children = node.Children();
+            node = nullptr;
+            for (const auto& child : children) {
+                if (workspace_name_equal(node_path(child).filename().native(), part.native())) {
+                    node = child;
+                    break;
+                }
+            }
+        }
+        tree.SelectedNode(node);
+    }
+
+    void build_scrollbar() {
+        const auto root = surface(253, 253, 255);
+        scroll = ScrollBar{};
+        scroll.Orientation(Orientation::Vertical);
+        scroll.HorizontalAlignment(HorizontalAlignment::Stretch);
+        scroll.VerticalAlignment(VerticalAlignment::Stretch);
+        scroll.IsTabStop(false);
+        scroll.SmallChange(1);
+        Automation::AutomationProperties::SetName(scroll, L"文档滚动条");
+        scroll.Scroll([this](auto const&, ScrollEventArgs const& args) {
+            if (toolbar.window) PostMessageW(owner, winui_scroll_message, static_cast<WPARAM>(args.NewValue() + 0.5), 0);
+        });
+        root.Children().Append(scroll);
+        scrollbar.source.Content(root);
+    }
+
+    Flyout text_form(const wchar_t* title, const wchar_t* placeholder, const wchar_t* submit_text,
+                     TextBox& box, UINT id) {
+        Flyout popup;
+        popup.ShouldConstrainToRootBounds(false);
+        popup.Placement(FlyoutPlacementMode::BottomEdgeAlignedRight);
+        StackPanel content;
+        content.Width(284);
+        content.Spacing(10);
+        content.Children().Append(label(title));
+        box = TextBox{};
+        box.PlaceholderText(placeholder);
+        Automation::AutomationProperties::SetName(box, title);
+        content.Children().Append(box);
+        Button submit;
+        set_button_feedback(submit);
+        submit.Content(box_value(submit_text));
+        submit.HorizontalAlignment(HorizontalAlignment::Right);
+        const auto weak_popup = make_weak(popup);
+        const auto submit_form = [this, weak_popup, id] {
+            if (const auto form = weak_popup.get()) form.Hide();
+            post(id);
+        };
+        submit.Click([submit_form](auto const&, auto const&) { submit_form(); });
+        box.KeyDown([submit_form](auto const&, const Xaml::Input::KeyRoutedEventArgs& args) {
+            if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
+                args.Handled(true);
+                submit_form();
+            }
+        });
+        content.Children().Append(submit);
+        popup.Content(content);
+        const auto weak_box = make_weak(box);
+        popup.Opened([weak_box](auto const&, auto const&) {
+            if (const auto input = weak_box.get()) {
+                input.Focus(FocusState::Programmatic);
+                input.SelectAll();
+            }
+        });
+        popup.Closed([this](auto const&, auto const&) { post(); });
+        return popup;
+    }
+
+    void build_forms() {
+        find_popup = text_form(L"查找", L"输入关键词", L"查找下一个", find_box, winui_find_next);
+        find_box.MaxLength(255);
+        link_popup = text_form(L"插入超链接", L"输入链接地址", L"插入", link_box, winui_insert_link);
+    }
+
+    void layout(double width, double height, bool sidebar_visible) {
+        const double available = width - 108 - (sidebar_visible ? 0 : 34);
+        double needed = 0;
+        for (const auto& item : toolbar_items) needed += item.width + 2;
+        auto shown = toolbar_items.size();
+        if (needed > available) {
+            while (shown && (needed > available - 34 || !toolbar_items[shown - 1].command)) {
+                needed -= toolbar_items[--shown].width + 2;
+            }
+        }
+        workspace.Visibility(visible(!sidebar_visible));
+        if (shown != visible_tools) {
+            for (std::size_t i = 0; i < tools.size(); ++i) tools[i].Visibility(visible(i < shown));
+            overflow_button.Visibility(visible(shown < tools.size()));
+            rebuild_overflow(shown);
+            visible_tools = shown;
+        }
+        insert_scroll.MaxHeight(std::clamp(height - toolbar_height - winui_menu_height - 42, 160.0, 468.0));
+    }
+
+    HWND owner;
+    Dispatching::DispatcherQueueController dispatcher{nullptr};
+    com_ptr<ShellApplication> application;
+    Island toolbar, menu_bar, sidebar, scrollbar;
+    TreeView tree{nullptr};
+    Button folder_button{nullptr};
+    Button file_button{nullptr};
+    Button view_button{nullptr};
+    ToggleMenuFlyoutItem source_view{nullptr};
+    ToggleMenuFlyoutItem workspace_view{nullptr};
+    ScrollBar scroll{nullptr};
+    Flyout find_popup{nullptr};
+    Flyout link_popup{nullptr};
+    TextBox find_box{nullptr};
+    TextBox link_box{nullptr};
+    std::filesystem::path requested_file;
+    std::optional<std::filesystem::path> pending_selection;
+    std::vector<FrameworkElement> tools;
+    Button workspace{nullptr};
+    Button overflow_button{nullptr};
+    Button insert_button{nullptr};
+    TextBlock paragraph{nullptr};
+    MenuFlyout overflow{nullptr};
+    Flyout insert_flyout{nullptr};
+    ScrollViewer insert_scroll{nullptr};
+    std::size_t visible_tools{toolbar_items.size() + 1};
+    unsigned heading{};
+    bool insert_open{};
+};
+
+WinUiShell::WinUiShell(HWND owner) : state_(std::make_unique<State>(owner)) {}
+
+WinUiShell::~WinUiShell() = default;
+
+std::unique_ptr<WinUiShell> WinUiShell::create(HWND owner) {
+    try {
+        auto shell = std::unique_ptr<WinUiShell>(new WinUiShell(owner));
+        shell->state_->build();
+        return shell;
+    } catch (const hresult_error& error) {
+        const auto message = std::wstring{L"WinUI 3 界面初始化失败。此窗口将使用原有界面。\n\n"} + error.message().c_str();
+        MessageBoxW(owner, message.c_str(), L"Zort", MB_OK | MB_ICONWARNING);
+        return {};
+    }
+}
+
+void WinUiShell::resize(RECT client, LONG sidebar, LONG scroll_left, LONG body_top) {
+    if (!state_->toolbar.window || client.right <= 0 || client.bottom <= 0) return;
+    const auto dpi = GetDpiForWindow(state_->owner);
+    const auto menu_bottom = MulDiv(static_cast<int>(winui_menu_height), dpi, 96);
+    const double scale = 96.0 / dpi;
+    state_->menu_bar.resize({0, 0, client.right, menu_bottom});
+    state_->toolbar.resize({sidebar, menu_bottom, client.right, body_top});
+    state_->sidebar.resize({0, menu_bottom, sidebar, client.bottom});
+    state_->scrollbar.resize({scroll_left, body_top, client.right, client.bottom});
+    state_->layout((client.right - sidebar) * scale, client.bottom * scale, sidebar != 0);
+}
+
+void WinUiShell::set_workspace(const std::filesystem::path& path) {
+    const auto roots = state_->tree.RootNodes();
+    state_->pending_selection.reset();
+    roots.Clear();
+    state_->tree.Visibility(visible(!path.empty()));
+    state_->folder_button.Visibility(visible(path.empty()));
+    if (!path.empty()) {
+        auto root = make_node(path, true);
+        state_->populate(root);
+        root.IsExpanded(true);
+        roots.Append(root);
+    }
+}
+
+void WinUiShell::select_file(const std::filesystem::path& relative) {
+    state_->select_file(relative);
+}
+
+std::filesystem::path WinUiShell::take_file() { return std::exchange(state_->requested_file, {}); }
+
+void WinUiShell::set_scroll(std::size_t top, std::size_t total, std::size_t page) {
+    const auto remaining = total > page ? total - page : 0;
+    state_->scroll.Maximum(static_cast<double>(remaining));
+    state_->scroll.ViewportSize(static_cast<double>(page));
+    state_->scroll.LargeChange(static_cast<double>(page));
+    state_->scroll.Value(static_cast<double>(top));
+    state_->scroll.Visibility(visible(remaining != 0));
+}
+
+void WinUiShell::set_view(bool source, bool workspace_visible) {
+    state_->source_view.IsChecked(source);
+    state_->workspace_view.IsChecked(workspace_visible);
+}
+
+void WinUiShell::set_paragraph(unsigned level) {
+    if (!state_->toolbar.window || level == state_->heading) return;
+    state_->heading = level;
+    state_->paragraph.Text(level ? hstring{L"标题 " + std::to_wstring(level)} : hstring{L"正文"});
+}
+
+void WinUiShell::toggle_insert() {
+    if (!state_->toolbar.window) return;
+    if (state_->insert_open) state_->insert_flyout.Hide();
+    else state_->insert_flyout.ShowAt(state_->insert_button);
+}
+
+void WinUiShell::focus() {
+    if (state_->toolbar.window) state_->toolbar.source.NavigateFocus(Hosting::XamlSourceFocusNavigationRequest{
+        Hosting::XamlSourceFocusNavigationReason::First});
+}
+
+bool WinUiShell::owns_focus(HWND window) const {
+    return state_->toolbar.owns(window) || state_->menu_bar.owns(window) || state_->sidebar.owns(window) ||
+           state_->scrollbar.owns(window);
+}
+
+bool WinUiShell::pre_translate(const MSG& message) const {
+    if (!state_->toolbar.window) return false;
+    if (message.hwnd == state_->owner &&
+        ((message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) ||
+         (message.message >= WM_IME_STARTCOMPOSITION && message.message <= WM_IME_COMPOSITION))) return false;
+    return ContentPreTranslateMessage(&message);
+}
+
+void WinUiShell::show_find(std::wstring_view query) {
+    state_->find_box.Text(hstring{query});
+    state_->find_popup.ShowAt(state_->insert_button);
+}
+
+void WinUiShell::show_link() {
+    state_->link_box.Text(L"");
+    state_->link_popup.ShowAt(state_->insert_button);
+}
+
+void WinUiShell::show_menu(bool view) {
+    const auto button = view ? state_->view_button : state_->file_button;
+    button.Flyout().ShowAt(button);
+}
+
+std::wstring WinUiShell::find_query() const { return state_->find_box.Text().c_str(); }
+
+std::wstring WinUiShell::link_target() const { return state_->link_box.Text().c_str(); }
+
+void WinUiShell::close() { state_->close(); }
+
+}  // namespace zort
