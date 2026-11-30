@@ -1,7 +1,9 @@
 #include "windows/editor_window.h"
+#include "windows/window_session.h"
 
 #include <imm.h>
 #include <windowsx.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <cmath>
@@ -12,15 +14,22 @@ namespace zort {
 namespace {
 
 constexpr float row_height = 38.0f;
-constexpr float document_padding_top = 27.0f;
-constexpr float inset = 14.0f;
+constexpr float document_padding_top = 10.0f;
+constexpr float page_margin = 76.0f;
+constexpr float sidebar_minimum_window_width = 620.0f;
 constexpr UINT_PTR blink_timer = 1;
 constexpr UINT_PTR repair_timer = 2;
+#ifdef ZORT_WINUI
+constexpr UINT_PTR link_hover_timer = 3;
+#endif
 
 constexpr D2D1_COLOR_F paper{0.997f, 0.996f, 0.990f, 1};
 constexpr D2D1_COLOR_F ink{0.107f, 0.133f, 0.168f, 1};
 constexpr D2D1_COLOR_F muted{0.310f, 0.355f, 0.390f, 1};
-constexpr D2D1_COLOR_F code_paper{0.940f, 0.949f, 0.952f, 1};
+constexpr float code_gray = 247.0f / 255.0f;
+constexpr D2D1_COLOR_F code_paper{code_gray, code_gray, code_gray, 1};
+constexpr D2D1_COLOR_F code_tag_paper{0.893f, 0.907f, 0.923f, 1};
+constexpr D2D1_COLOR_F inline_code_paper{0.917f, 0.908f, 0.957f, 1};
 constexpr D2D1_COLOR_F select_paper{0.785f, 0.862f, 0.947f, 1};
 constexpr D2D1_COLOR_F caret_ink{0.065f, 0.320f, 0.450f, 1};
 
@@ -28,7 +37,79 @@ bool control() { return (GetKeyState(VK_CONTROL) & 0x8000) != 0; }
 bool shift() { return (GetKeyState(VK_SHIFT) & 0x8000) != 0; }
 bool is_fence(RowKind kind) { return kind == RowKind::fence_open || kind == RowKind::fence_close; }
 
+float clamp_sidebar_width(float desired, float window_width) {
+    return std::clamp(desired, 174.0f, std::min(window_width / 2.0f, window_width - 400.0f));
+}
+
 UINT32 narrow(std::size_t value) { return static_cast<UINT32>(value); }
+
+class ImageBox final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDWriteInlineObject> {
+public:
+    ImageBox(float width, float height) : width_(width), height_(height) {}
+
+    HRESULT STDMETHODCALLTYPE Draw(void*, IDWriteTextRenderer*, FLOAT, FLOAT, BOOL, BOOL, IUnknown*) override {
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMetrics(DWRITE_INLINE_OBJECT_METRICS* metrics) override {
+        *metrics = {width_, height_, height_, FALSE};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetOverhangMetrics(DWRITE_OVERHANG_METRICS* metrics) override {
+        *metrics = {};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetBreakConditions(DWRITE_BREAK_CONDITION* before, DWRITE_BREAK_CONDITION* after) override {
+        *before = *after = DWRITE_BREAK_CONDITION_NEUTRAL;
+        return S_OK;
+    }
+
+private:
+    float width_;
+    float height_;
+};
+
+std::vector<D2D1_RECT_F> measure_inline_code(IDWriteTextLayout* layout, std::span<const Run> runs) {
+    std::vector<D2D1_RECT_F> bounds;
+    if (!layout) return bounds;
+    const auto append = [&bounds](const DWRITE_HIT_TEST_METRICS& hit) {
+        if (hit.width > 0.0f && hit.height > 0.0f) {
+            bounds.push_back(D2D1::RectF(hit.left - 2.0f, hit.top - 1.0f,
+                                         hit.left + hit.width + 2.0f, hit.top + hit.height + 1.0f));
+        }
+    };
+    for (std::size_t index = 0; index < runs.size();) {
+        const auto& first = runs[index++];
+        if (!(first.style & monospace)) continue;
+        auto end = first.start + first.length;
+        while (index < runs.size() && (runs[index].style & monospace) && runs[index].start == end) {
+            end += runs[index++].length;
+        }
+        const auto start = narrow(first.start);
+        const auto length = narrow(end - first.start);
+        DWRITE_HIT_TEST_METRICS hits[4]{};
+        UINT32 count{};
+        if (SUCCEEDED(layout->HitTestTextRange(start, length, 0, 0, hits, narrow(std::size(hits)), &count))) {
+            for (UINT32 i = 0; i < count; ++i) append(hits[i]);
+        } else if (count > std::size(hits)) {
+            std::vector<DWRITE_HIT_TEST_METRICS> regions(count);
+            if (SUCCEEDED(layout->HitTestTextRange(start, length, 0, 0, regions.data(), count, &count))) {
+                for (UINT32 i = 0; i < count; ++i) append(regions[i]);
+            }
+        }
+    }
+    return bounds;
+}
+
+void paint_inline_code(const Canvas& canvas, std::span<const D2D1_RECT_F> bounds, float x, float y) {
+    if (bounds.empty()) return;
+    const auto context = canvas.context();
+    const auto brush = canvas.brush(inline_code_paper);
+    for (const auto& rect : bounds) {
+        const auto placed = D2D1::RectF(x + rect.left, y + rect.top, x + rect.right, y + rect.bottom);
+        context->FillRoundedRectangle(D2D1::RoundedRect(placed, 4.0f, 4.0f), brush);
+    }
+}
 
 int scroll_int(std::size_t value) {
     return static_cast<int>(std::min(value, static_cast<std::size_t>(std::numeric_limits<int>::max())));
@@ -67,8 +148,9 @@ void create_menu(HWND window) {
 bool EditorWindow::initialize() {
     if (!canvas_.initialize()) return false;
     const auto factory = canvas_.text_factory();
-    if (FAILED(factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                          DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"zh-CN", &normal_)) ||
+    if (FAILED(factory->CreateTextFormat(paragraph_font_family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                          paragraph_font_sizes[0], L"zh-CN", &normal_)) ||
         FAILED(factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                           DWRITE_FONT_STRETCH_NORMAL, 15.0f, L"zh-CN", &mono_)) ||
         FAILED(factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -123,6 +205,18 @@ float EditorWindow::body_top() const {
 float EditorWindow::first_row_y() const { return body_top() + document_padding_top; }
 
 bool EditorWindow::pre_translate(MSG& message) {
+    if (language_row_ && message.hwnd == language_field_) {
+        if (message.message == WM_KEYDOWN && (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE)) {
+            const auto context = ImmGetContext(language_field_);
+            const bool composing = context && ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0) > 0;
+            if (context) ImmReleaseContext(language_field_, context);
+            if (!composing) {
+                close_language_field(message.wParam == VK_RETURN, true);
+                return true;
+            }
+        }
+        return false;
+    }
 #ifdef ZORT_WINUI
     if (winui_shell_ && winui_shell_->pre_translate(message)) return true;
 #endif
@@ -140,12 +234,29 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
     }
     switch (message) {
     case WM_CREATE: return initialize() ? 0 : -1;
-    case WM_COMMAND: command(LOWORD(wparam)); return 0;
+    case WM_COMMAND:
+        if (language_field_ && reinterpret_cast<HWND>(lparam) == language_field_) {
+            if (HIWORD(wparam) == EN_KILLFOCUS) close_language_field(true);
+        } else {
+            command(LOWORD(wparam));
+        }
+        return 0;
+    case image_ready_message:
+        if (images_.collect() && !source_) {
+            close_link_form(true);
+            update_scroll();
+            position_language_field();
+            refresh();
+        }
+        return 0;
+    case git_ready_message: process_git_results(); return 0;
 #ifdef ZORT_WINUI
     case winui_command_message:
+        if (wparam == winui_accept_link) { accept_link_form(); return 0; }
+        if (wparam == winui_cancel_link) { close_link_form(true); return 0; }
         if (winui_shell_ && GetActiveWindow() == window_) {
             const auto focus = GetFocus();
-            if (wparam || !focus || winui_shell_->owns_focus(focus)) SetFocus(window_);
+            if (wparam || (!winui_shell_->link_has_focus() && (!focus || winui_shell_->owns_window(focus)))) SetFocus(window_);
         }
         if (wparam) command(static_cast<UINT>(wparam));
         return 0;
@@ -158,13 +269,27 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         }
         return 0;
     case winui_scroll_message:
-        if (static_cast<std::size_t>(wparam) != top_) scroll_to(static_cast<std::size_t>(wparam));
+        if (static_cast<std::size_t>(wparam) != top_) {
+            close_language_field(true, GetFocus() == language_field_);
+            scroll_to(static_cast<std::size_t>(wparam));
+        }
+        return 0;
+    case winui_sidebar_resize_message:
+        resize_sidebar(static_cast<float>(lparam) / scale_);
         return 0;
 #endif
     case WM_NOTIFY: return lparam ? tree_notify(reinterpret_cast<NMHDR*>(lparam)) : 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paint(); return 0;
+    case WM_WINDOWPOSCHANGED: {
+        const auto result = DefWindowProcW(window_, message, wparam, lparam);
+        refresh_git_badge();
+        return result;
+    }
     case WM_SIZE:
+        close_language_field(true, GetFocus() == language_field_);
+        if (wparam == SIZE_MAXIMIZED) last_maximized_ = true;
+        else if (wparam == SIZE_RESTORED) last_maximized_ = false;
         resize_workspace();
         scroll_to(top_);
         refresh();
@@ -180,11 +305,17 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
     case WM_GETMINMAXINFO: {
         const auto size = reinterpret_cast<MINMAXINFO*>(lparam);
         const auto dpi = GetDpiForWindow(window_);
-        size->ptMinTrackSize = {MulDiv(530, dpi ? dpi : 96, 96), MulDiv(490, dpi ? dpi : 96, 96)};
+        size->ptMinTrackSize = {MulDiv(minimum_window_width, dpi ? dpi : 96, 96),
+                                MulDiv(minimum_window_height, dpi ? dpi : 96, 96)};
         return 0;
     }
     case WM_ACTIVATE:
-        if (LOWORD(wparam) == WA_INACTIVE) close_panel();
+        if (LOWORD(wparam) == WA_INACTIVE) {
+            close_panel();
+            close_link_form();
+        } else if (!displaying_git_notice_) {
+            refresh_git_status(true);
+        }
         break;
     case WM_SETFOCUS: {
         focused_ = true;
@@ -202,6 +333,10 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         refresh();
         return 0;
     case WM_TIMER:
+        if (wparam == git_title_timer) { refresh_git_badge(); return 0; }
+#ifdef ZORT_WINUI
+        if (wparam == link_hover_timer) { check_link_hover(); return 0; }
+#endif
         if (wparam == blink_timer) caret_visible_ = !caret_visible_;
         if (wparam == repair_timer) KillTimer(window_, repair_timer);
         refresh();
@@ -215,6 +350,8 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         break;
 #endif
     case WM_KEYDOWN:
+        close_link_form();
+        pressed_link_.reset();
 #ifdef ZORT_WINUI
         if (winui_shell_ && wparam == VK_F6) {
             winui_shell_->focus();
@@ -227,12 +364,28 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         break;
     case WM_CHAR: character(static_cast<wchar_t>(wparam)); return 0;
     case WM_LBUTTONDOWN: {
-        SetFocus(window_);
         const float x = static_cast<float>(GET_X_LPARAM(lparam)) / scale_;
         const float y = static_cast<float>(GET_Y_LPARAM(lparam)) / scale_;
-        if (chrome_click(x, y)) return 0;
         const auto bounds = area();
+        if (!using_winui_shell() && bounds.sidebar && x >= bounds.sidebar - sidebar_grip_width && x < bounds.sidebar) {
+            sidebar_drag_offset_ = bounds.sidebar - x;
+            SetCapture(window_);
+            return 0;
+        }
+        SetFocus(window_);
+        close_link_form();
+        if (chrome_click(x, y)) return 0;
+        if (const auto language = language_tag_at(x, y, bounds)) {
+            open_language_field(*language);
+            return 0;
+        }
         if (y < bounds.bottom) {
+            if (!shift() && !control()) {
+                if (const auto link = link_at(x, y, bounds)) {
+                    pressed_link_ = Position{link->row, link->pair.open};
+                    link_press_point_ = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                }
+            }
             const auto pos = point(x, y);
             const auto& row = layout(pos.row);
             const auto start = row_x(row, bounds);
@@ -248,35 +401,66 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         }
         return 0;
     }
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
+        const POINT point_px{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        const float x = static_cast<float>(point_px.x) / scale_, y = static_cast<float>(point_px.y) / scale_;
+        if (sidebar_drag_offset_) {
+            resize_sidebar(x + *sidebar_drag_offset_);
+            return 0;
+        }
         if (dragging_ && (wparam & MK_LBUTTON)) {
-            const float y = static_cast<float>(GET_Y_LPARAM(lparam)) / scale_;
+            if (pressed_link_) {
+                const auto dpi = GetDpiForWindow(window_);
+                if (std::abs(point_px.x - link_press_point_.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
+                    std::abs(point_px.y - link_press_point_.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return 0;
+                pressed_link_.reset();
+            }
             if (y < body_top()) scroll_to(top_ > 0 ? top_ - 1 : 0);
             if (y >= area().bottom) scroll_to(top_ + 1);
-            move(point(static_cast<float>(GET_X_LPARAM(lparam)) / scale_, y), true);
-        } else if (chrome_hover(static_cast<float>(GET_X_LPARAM(lparam)) / scale_,
-                                static_cast<float>(GET_Y_LPARAM(lparam)) / scale_)) {
-            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
-            TrackMouseEvent(&track);
+            move(point(x, y), true);
+        } else {
+            if (chrome_hover(x, y)) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+                TrackMouseEvent(&track);
+            }
+#ifdef ZORT_WINUI
+            if (!(wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) hover_link(x, y);
+#endif
         }
         return 0;
+    }
     case WM_MOUSELEAVE: if (hovered_) { hovered_ = 0; refresh(); } return 0;
     case WM_SETCURSOR: {
         if (LOWORD(lparam) != HTCLIENT) break;
+        if (language_field_ && reinterpret_cast<HWND>(wparam) == language_field_) return FALSE;
+#ifdef ZORT_WINUI
+        if (winui_shell_ && winui_shell_->owns_window(reinterpret_cast<HWND>(wparam))) return FALSE;
+#endif
         POINT cursor{};
         GetCursorPos(&cursor);
         ScreenToClient(window_, &cursor);
         const auto bounds = area();
         const float x = static_cast<float>(cursor.x) / scale_, y = static_cast<float>(cursor.y) / scale_;
+        if (sidebar_drag_offset_ || (!using_winui_shell() && bounds.sidebar &&
+            x >= bounds.sidebar - sidebar_grip_width && x < bounds.sidebar)) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
         const auto panel = panel_bounds(bounds);
         const bool in_panel = panel_open_ && x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom;
         const bool in_chrome = in_panel || x < bounds.sidebar || x >= bounds.width || y < body_top() || y >= bounds.bottom;
-        const auto cursor_id = !in_panel && sidebar_control(bounds, x, y) ? IDC_HAND
-            : in_chrome ? IDC_ARROW : IDC_IBEAM;
+        const auto clickable = !in_panel && (sidebar_control(bounds, x, y) ||
+            language_tag_at(x, y, bounds) || (!dragging_ && link_at(x, y, bounds)));
+        const auto cursor_id = clickable ? IDC_HAND : in_chrome ? IDC_ARROW : IDC_IBEAM;
         SetCursor(LoadCursorW(nullptr, cursor_id));
         return TRUE;
     }
     case WM_LBUTTONUP:
+        if (sidebar_drag_offset_) {
+            resize_sidebar(static_cast<float>(GET_X_LPARAM(lparam)) / scale_ + *sidebar_drag_offset_);
+            ReleaseCapture();
+            return 0;
+        }
         if (sidebar_pressed_) {
             const float x = static_cast<float>(GET_X_LPARAM(lparam)) / scale_;
             const float y = static_cast<float>(GET_Y_LPARAM(lparam)) / scale_;
@@ -288,11 +472,19 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
             if (sidebar_control(area(), x, y) == pressed) command(pressed);
             return 0;
         }
-        if (dragging_) ReleaseCapture();
+        if (const auto pressed = std::exchange(pressed_link_, {})) {
+            const float x = static_cast<float>(GET_X_LPARAM(lparam)) / scale_;
+            const float y = static_cast<float>(GET_Y_LPARAM(lparam)) / scale_;
+            const auto target = link_at(x, y, area());
+            ReleaseCapture();
+            if (target && Position{target->row, target->pair.open} == *pressed) open_hyperlink(*target);
+        } else if (dragging_) ReleaseCapture();
         dragging_ = false;
         return 0;
     case WM_CAPTURECHANGED:
+        sidebar_drag_offset_.reset();
         dragging_ = false;
+        pressed_link_.reset();
         if (sidebar_pressed_) {
             sidebar_pressed_ = 0;
             refresh();
@@ -300,6 +492,8 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         return 0;
     case WM_MOUSEWHEEL: {
         if (panel_open_) return 0;
+        close_link_form(true);
+        close_language_field(true, GetFocus() == language_field_);
         wheel_ += GET_WHEEL_DELTA_WPARAM(wparam);
         const int step = wheel_ / WHEEL_DELTA;
         wheel_ %= WHEEL_DELTA;
@@ -315,21 +509,35 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         }
         return 0;
     }
-    case WM_VSCROLL: scroll_window(LOWORD(wparam)); return 0;
+    case WM_VSCROLL:
+        close_language_field(true, GetFocus() == language_field_);
+        scroll_window(LOWORD(wparam));
+        return 0;
     case WM_IME_SETCONTEXT:
         return DefWindowProcW(window_, message, wparam, lparam & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
     case WM_IME_STARTCOMPOSITION: start_composition(); return 0;
     case WM_IME_COMPOSITION: read_composition(lparam); return 0;
     case WM_IME_ENDCOMPOSITION: end_composition(); return 0;
     case WM_CLOSE:
+        if (closing_git_) return 0;
+        close_link_form(true);
+        close_language_field(true);
         if (maybe_save()) {
-#ifdef ZORT_WINUI
-            if (winui_shell_) winui_shell_->close();
-#endif
-            DestroyWindow(window_);
+            if (git_.flush()) {
+                closing_git_ = true;
+                update_title();
+                EnableWindow(window_, FALSE);
+            } else {
+                close_window();
+            }
         }
         return 0;
     case WM_DESTROY:
+        git_badge_.close(window_);
+        language_row_.reset();
+        if (language_field_) DestroyWindow(std::exchange(language_field_, nullptr));
+        if (language_font_) DeleteObject(std::exchange(language_font_, nullptr));
+        images_.stop();
         if (tree_) {
             TreeView_DeleteAllItems(tree_);
             TreeView_SetImageList(tree_, nullptr, TVSIL_NORMAL);
@@ -346,27 +554,60 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
 EditorWindow::Area EditorWindow::area() const {
     RECT size{};
     GetClientRect(window_, &size);
+    const float client_width = static_cast<float>(size.right) / scale_;
 #ifdef ZORT_WINUI
     if (winui_shell_) size.right = std::max(0L, size.right - static_cast<LONG>(winui_scroll_width * scale_ + .5f));
 #endif
     const float width = static_cast<float>(size.right) / scale_;
     const float bottom = static_cast<float>(size.bottom) / scale_;
-    const float sidebar = sidebar_open_ && width >= 620 ? std::clamp(width * .205f, 174.0f, 238.0f) : 0;
-    const float margin = std::max(24.0f, (width - sidebar - 1110.0f) / 2.0f);
-    return {width, bottom, sidebar + margin, width - margin, sidebar,
+    const float sidebar = sidebar_open_ && width >= sidebar_minimum_window_width
+        ? clamp_sidebar_width(sidebar_width_.value_or(std::min(width * .205f, 238.0f)), width) : 0;
+    const float left = sidebar + page_margin;
+    // The WinUI scrollbar occupies part of the right page margin.
+    return {width, bottom, left, std::max(left, client_width - page_margin), sidebar,
             static_cast<UINT>(size.right), static_cast<UINT>(size.bottom)};
 }
 
-float EditorWindow::text_x(const Area& bounds) const { return bounds.left + inset - horizontal_; }
-
-float EditorWindow::row_advance(std::size_t row) const {
-    return !source_ && document_.line(row).block.kind == RowKind::table_rule ? 4.0f : row_height;
+void EditorWindow::resize_sidebar(float width) {
+    const auto bounds = area();
+    if (!bounds.sidebar) return;
+    const auto next = clamp_sidebar_width(width, bounds.width);
+    if (std::lround(next * scale_) == std::lround(bounds.sidebar * scale_)) return;
+    close_link_form(true);
+    close_language_field(true, GetFocus() == language_field_);
+    sidebar_width_ = next;
+    resize_workspace();
+    update_scroll();
+    refresh();
 }
 
-float EditorWindow::visible_row_y(std::size_t row) const {
+float EditorWindow::text_x(const Area& bounds) const { return bounds.left - horizontal_; }
+
+float EditorWindow::row_advance(std::size_t row, bool request_images) {
+    if (!source_) {
+        const auto& line = document_.line(row);
+        const auto kind = line.block.kind;
+        if (kind == RowKind::fence_close) return 0.0f;
+        if (kind == RowKind::table_rule) return 4.0f;
+        if (kind == RowKind::prose && line.text.find("![") != std::string::npos) {
+            return layout(row, request_images).height;
+        }
+    }
+    return row_height;
+}
+
+float EditorWindow::visible_row_y(std::size_t row) {
     auto y = first_row_y();
     for (auto index = top_; index < row; ++index) y += row_advance(index);
     return y;
+}
+
+Position EditorWindow::visual_position(Position position) const {
+    if (!source_ && position.row > 0 && document_.line(position.row).block.kind == RowKind::fence_close) {
+        --position.row;
+        position.byte = document_.line(position.row).text.size();
+    }
+    return position;
 }
 
 float EditorWindow::row_text_top(const Layout& row) const {
@@ -384,9 +625,8 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> EditorWindow::make_layout(const Projec
         FAILED(canvas_.text_factory()->CreateTextLayout(text.empty() ? L"" : text.data(), narrow(text.size()),
                                                         format, 10000000.0f, row_height, &result))) return {};
     if (projection.heading && !text.empty()) {
-        constexpr float heading_sizes[]{0.0f, 29.0f, 25.0f, 22.0f, 19.0f, 17.0f, 16.0f};
         const DWRITE_TEXT_RANGE range{0, narrow(text.size())};
-        result->SetFontSize(heading_sizes[projection.heading], range);
+        result->SetFontSize(paragraph_font_sizes[projection.heading], range);
         result->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
     }
     for (const auto& run : projection.runs) {
@@ -402,18 +642,60 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> EditorWindow::make_layout(const Projec
     return result;
 }
 
-EditorWindow::Layout& EditorWindow::layout(std::size_t row) {
+EditorWindow::Layout& EditorWindow::layout(std::size_t row, bool request_images) {
     const auto& line = document_.line(row);
     auto& item = cache_[row];
     const bool header = !source_ && line.block.kind == RowKind::prose && row + 1 < document_.size() &&
                         document_.line(row + 1).block.kind == RowKind::table_rule && is_pipe_row(line.text);
-    if (item.stamp != line.stamp || item.table_header != header) {
+    bool rebuild = item.stamp != line.stamp || item.table_header != header;
+    if (rebuild) {
         item.stamp = line.stamp;
         item.table_header = header;
         item.projection = project(line, source_, header);
+        item.images_requested = false;
+    }
+    if (!item.projection.images.empty()) {
+        const auto bounds = area();
+        const auto width = std::clamp(bounds.right - bounds.left - 2.0f, 1.0f, 960.0f);
+        const auto height = std::clamp(bounds.bottom - first_row_y() - row_height, 1.0f, 740.0f);
+        rebuild = rebuild || width != item.image_width || height != item.image_height ||
+                  item.image_revision != images_.revision() || (request_images && !item.images_requested);
+        item.image_width = width;
+        item.image_height = height;
+        item.image_revision = images_.revision();
+    }
+    if (rebuild) {
         item.text = make_layout(item.projection, item.projection.text);
         if (header && item.text) item.text->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {0, narrow(item.projection.text.size())});
+        item.height = row_height;
+        item.pictures.clear();
+        if (item.text && !item.projection.images.empty()) {
+            const auto base = path_.empty() ? workspace_ : path_.parent_path();
+            item.images_requested = request_images;
+            for (const auto& image : item.projection.images) {
+                const auto target = std::string_view(line.text).substr(image.target_begin, image.target_end - image.target_begin);
+                auto asset = images_.get(local_image_path(target, base), window_, request_images);
+                if (!asset || !image.length) continue;
+                const auto width = static_cast<float>(asset->width);
+                const auto height = static_cast<float>(asset->height);
+                const auto scale = std::min({1.0f, item.image_width / width, item.image_height / height});
+                const DWRITE_TEXT_RANGE range{narrow(image.start), narrow(image.length)};
+                auto box = Microsoft::WRL::Make<ImageBox>(width * scale, height * scale);
+                if (box && SUCCEEDED(item.text->SetInlineObject(box.Get(), range))) {
+                    item.pictures.push_back({std::move(asset), std::move(box), range, width * scale, height * scale});
+                }
+            }
+            if (!item.pictures.empty()) {
+                item.text->SetMaxHeight(item.image_height + row_height);
+                DWRITE_TEXT_METRICS metrics{};
+                if (SUCCEEDED(item.text->GetMetrics(&metrics))) {
+                    item.height = std::max(row_height, row_text_top(item) + metrics.height + 7.0f);
+                }
+            }
+        }
+        item.inline_code_bounds = measure_inline_code(item.text.Get(), item.projection.runs);
         item.clusters.clear();
+        item.code_state = 0;
     }
     return item;
 }
@@ -454,19 +736,21 @@ void EditorWindow::paint_document() {
                                                            -static_cast<float>(start_y) / scale_));
         context->Clear(paper);
         context->PushAxisAlignedClip(D2D1::RectF(bounds.sidebar, body_top(), bounds.width, bounds.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        const auto caret = visual_position(selection_.caret);
         auto y = first_row_y();
         auto row = top_;
         for (; row < document_.size() && y < bounds.bottom; ++row) {
-            draw_row(row, y, bounds);
-            y += row_advance(row);
+            const auto height = row_advance(row, true);
+            if (height > 0.0f) draw_row(row, y, height, bounds, caret);
+            y += height;
         }
         context->PopAxisAlignedClip();
         if (!winui) draw_chrome(bounds);
         submitted = canvas_.present();
 #ifdef ZORT_WINUI
         if (winui_shell_) {
-            const auto caret = cache_.find(selection_.caret.row);
-            winui_shell_->set_paragraph(caret == cache_.end() ? 0 : caret->second.projection.heading);
+            const auto active = cache_.find(caret.row);
+            winui_shell_->set_paragraph(active == cache_.end() ? 0 : active->second.projection.heading);
         }
 #endif
         trim_cache(row);
@@ -487,42 +771,50 @@ void EditorWindow::paint_document() {
     }
 }
 
-void EditorWindow::draw_row(std::size_t index, float y, const Area& bounds) {
+void EditorWindow::draw_row(std::size_t index, float y, float height, const Area& bounds, Position caret_position) {
     auto& row = layout(index);
     const auto kind = row.projection.kind;
     const auto context = canvas_.context();
     auto x = row_x(row, bounds);
     const auto text_y = y + row_text_top(row);
     if (kind == RowKind::table_rule) { draw_block(row, bounds, y, x); return; }
-    if (kind == RowKind::code || is_fence(kind)) {
-        context->FillRectangle(D2D1::RectF(bounds.left, y, bounds.right, y + row_height), canvas_.brush(code_paper));
+    if (kind == RowKind::code || kind == RowKind::fence_open) {
+        context->FillRectangle(D2D1::RectF(bounds.left, y, bounds.right, y + height), canvas_.brush(code_paper));
         if (kind == RowKind::fence_open) {
-            const auto& line = document_.line(index);
-            auto info = std::string_view(line.text).substr(line.block.content_begin);
-            info = info.substr(0, info.find_first_of(" \t"));
-            info = info.substr(0, std::min<std::size_t>(info.size(), 128));
-            const auto label = info.empty() ? std::wstring(L"代码") : to_utf16(info);
-            context->DrawText(label.data(), narrow(label.size()), note_.Get(),
-                              D2D1::RectF(bounds.left + inset, y + 11.0f, bounds.right - inset, y + row_height),
-                              canvas_.brush(muted), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            x = bounds.left + inset;
+            const auto tag = language_tag_bounds(y, bounds);
+            if (tag.right > tag.left + 12.0f) {
+                const auto info = fence_language(document_.line(index));
+                const auto label = info.empty() ? std::wstring(L"设置语言") : to_utf16(info.substr(0, 128));
+                context->FillRoundedRectangle(D2D1::RoundedRect(tag, 4.0f, 4.0f), canvas_.brush(code_tag_paper));
+                context->DrawText(label.data(), narrow(label.size()), note_.Get(),
+                                  D2D1::RectF(tag.left + 6.0f, tag.top + 4.0f, tag.right - 6.0f, tag.bottom),
+                                  canvas_.brush(muted), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            x = bounds.left + code_padding;
         }
     }
 
-    context->PushAxisAlignedClip(D2D1::RectF(bounds.left, y, bounds.right, y + row_height), D2D1_ANTIALIAS_MODE_ALIASED);
+    const auto padding = kind == RowKind::code ? std::min(code_padding, (bounds.right - bounds.left) / 2) : 0.0f;
+    context->PushAxisAlignedClip(D2D1::RectF(bounds.left + padding, y, bounds.right - padding, y + height),
+                                 D2D1_ANTIALIAS_MODE_ALIASED);
     draw_block(row, bounds, y, x);
+    const bool active_composition = selection_.caret.row == index && composing_ && !is_fence(kind);
+    if (!active_composition) {
+        draw_pictures(row.text.Get(), row.pictures, x, text_y);
+        paint_inline_code(canvas_, row.inline_code_bounds, x, text_y);
+    }
     if (!selection_.empty() && !composing_) draw_selection(row, index, x, text_y, bounds);
-    const auto brush = canvas_.brush(ink);
-    if (selection_.caret.row == index && composing_ && !is_fence(kind)) {
-        draw_composition(row, x, text_y, brush);
+    if (active_composition) {
+        draw_composition(row, x, text_y);
     } else {
         if (row.text && !row.projection.text.empty()) {
-            draw_styled_text(row, x, text_y);
+            if (kind == RowKind::code) draw_code_text(row, index, x, text_y);
+            else draw_styled_text(row, x, text_y);
         }
-        if (focused_ && selection_.caret.row == index && (caret_visible_ || composing_)) {
-            const auto at = row.projection.display_offset(selection_.caret.byte);
+        if (focused_ && caret_position.row == index && (caret_visible_ || composing_)) {
+            const auto at = row.projection.display_offset(caret_position.byte);
             const auto caret = text_caret(row.text.Get(), at, row.projection.text.size());
-            const auto caret_x = kind == RowKind::fence_open ? bounds.left + inset - 6.0f : x + caret.x;
+            const auto caret_x = kind == RowKind::fence_open ? x - 6.0f : x + caret.x;
             context->FillRectangle(D2D1::RectF(caret_x, text_y + caret.y, caret_x + 1.5f,
                                                 text_y + caret.y + caret.height), canvas_.brush(caret_ink));
             position_ime(caret_x, text_y + caret.y, caret.height);
@@ -531,13 +823,32 @@ void EditorWindow::draw_row(std::size_t index, float y, const Area& bounds) {
     context->PopAxisAlignedClip();
 }
 
+void EditorWindow::draw_pictures(IDWriteTextLayout* text, std::span<const InlinePicture> pictures, float x, float y) {
+    if (!text || pictures.empty()) return;
+    DWRITE_LINE_METRICS line{};
+    UINT32 count{};
+    if (FAILED(text->GetLineMetrics(&line, 1, &count)) || count != 1) return;
+    for (const auto& image : pictures) {
+        float left{}, top{};
+        DWRITE_HIT_TEST_METRICS hit{};
+        if (FAILED(text->HitTestTextPosition(image.range.startPosition, FALSE, &left, &top, &hit))) continue;
+        const auto bottom = y + line.baseline;
+        const auto rect = D2D1::RectF(x + hit.left, bottom - image.height, x + hit.left + image.width, bottom);
+        if (auto* bitmap = image.asset->bitmap(canvas_)) {
+            canvas_.context()->DrawBitmap(bitmap, rect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    }
+}
+
 void EditorWindow::draw_selection(const Layout& row, std::size_t index, float x, float y, const Area& bounds) {
     const auto first = selection_.begin();
     const auto last = selection_.end();
     if (index < first.row || index > last.row) return;
     const auto begin = index == first.row ? row.projection.display_offset(first.byte) : 0;
     const auto end = index == last.row ? row.projection.display_offset(last.byte) : row.projection.text.size();
-    const auto brush = canvas_.brush(select_paper);
+    auto selection_color = select_paper;
+    if (!row.pictures.empty()) selection_color.a = 0.55f;
+    const auto brush = canvas_.brush(selection_color);
     const auto context = canvas_.context();
     if (row.text && begin < end) {
         DWRITE_HIT_TEST_METRICS one{};
@@ -562,19 +873,56 @@ void EditorWindow::draw_selection(const Layout& row, std::size_t index, float x,
     }
 }
 
-void EditorWindow::draw_composition(Layout& row, float x, float y, ID2D1SolidColorBrush* brush) {
-    auto text = row.projection.text;
+void EditorWindow::draw_composition(const Layout& row, float x, float y) {
+    const auto& projection = row.projection;
+    auto text = projection.text;
     const auto start = selection_.begin();
     const auto finish = selection_.end();
-    const auto at = row.projection.display_offset(selection_.caret.byte);
-    const auto from = start.row == finish.row ? row.projection.display_offset(start.byte) : at;
-    const auto to = start.row == finish.row ? row.projection.display_offset(finish.byte) : at;
+    const bool same_row = start.row == finish.row;
+    const auto source_begin = same_row ? start.byte : selection_.caret.byte;
+    const auto source_end = same_row ? finish.byte : source_begin;
+    const auto from = projection.display_offset(source_begin);
+    const auto to = projection.display_offset(source_end);
     text.replace(from, to - from, composition_);
-    auto temp = make_layout(row.projection, text);
+
+    Projection format;
+    format.kind = projection.kind;
+    format.heading = projection.heading;
+    format.columns = projection.columns;
+    const auto copy_runs = [&](std::size_t begin, std::size_t end, std::size_t destination) {
+        for (const auto& run : projection.runs) {
+            const auto first = std::max(begin, run.start);
+            const auto last = std::min(end, run.start + run.length);
+            if (first < last) format.runs.push_back({destination + first - begin, last - first, run.style});
+        }
+    };
+    copy_runs(0, from, 0);
+    if (!composition_.empty()) {
+        unsigned style = 0;
+        for (const auto& pair : projection.pairs) {
+            if (pair.begin <= source_begin && source_end <= pair.end) style |= pair.style;
+        }
+        if (style) format.runs.push_back({from, composition_.size(), style});
+    }
+    copy_runs(to, projection.text.size(), from + composition_.size());
+    auto temp = make_layout(format, text);
     if (!temp) return;
+    std::vector<InlinePicture> pictures;
+    if (!row.pictures.empty()) {
+        temp->SetMaxHeight(row.image_height + row_height);
+        for (auto picture : row.pictures) {
+            const auto first = static_cast<std::size_t>(picture.range.startPosition);
+            const auto last = first + picture.range.length;
+            if (from < last && first < to) continue;
+            if (first >= to) picture.range.startPosition = narrow(from + composition_.size() + first - to);
+            if (SUCCEEDED(temp->SetInlineObject(picture.box.Get(), picture.range))) pictures.push_back(std::move(picture));
+        }
+    }
     if (!composition_.empty()) temp->SetUnderline(TRUE, DWRITE_TEXT_RANGE{narrow(from), narrow(composition_.size())});
     const auto context = canvas_.context();
-    context->DrawTextLayout(D2D1::Point2F(x, y), temp.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    draw_pictures(temp.Get(), pictures, x, y);
+    paint_inline_code(canvas_, measure_inline_code(temp.Get(), format.runs), x, y);
+    context->DrawTextLayout(D2D1::Point2F(x, y), temp.Get(), canvas_.brush(ink), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     const auto caret = text_caret(temp.Get(), from + composition_cursor_, text.size());
     context->FillRectangle(D2D1::RectF(x + caret.x, y + caret.y, x + caret.x + 1.5f,
                                         y + caret.y + caret.height), canvas_.brush(caret_ink));
@@ -587,14 +935,163 @@ void EditorWindow::trim_cache(std::size_t visible_end) {
     std::erase_if(cache_, [begin, end](const auto& item) { return item.first < begin || item.first >= end; });
 }
 
-Position EditorWindow::point(float x, float y) {
+D2D1_RECT_F EditorWindow::language_tag_bounds(float y, const Area& bounds) const {
+    const auto left = bounds.left + code_padding - 4.0f;
+    return D2D1::RectF(left, y + 7.0f, std::min(left + 88.0f, bounds.right), y + 31.0f);
+}
+
+std::optional<std::size_t> EditorWindow::language_tag_at(float x, float y, const Area& bounds) {
+    const auto horizontal = language_tag_bounds(0.0f, bounds);
+    if (source_ || x < horizontal.left || x >= horizontal.right || y < first_row_y() || y >= bounds.bottom) return {};
+    const auto [row, top] = row_at(y, bounds);
+    if (document_.line(row).block.kind != RowKind::fence_open) return {};
+    const auto tag = language_tag_bounds(top, bounds);
+    if (tag.right <= tag.left + 12.0f || y < tag.top || y >= tag.bottom) return {};
+    return row;
+}
+
+void EditorWindow::open_language_field(std::size_t row) {
+    if (!language_field_) {
+        language_field_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
+                                          0, 0, 0, 0, window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!language_field_) return;
+        SendMessageW(language_field_, EM_SETLIMITTEXT, 128, 0);
+    }
+    const auto font = CreateFontW(-std::max(1, static_cast<int>(13.0f * scale_ + 0.5f)), 0, 0, 0, FW_NORMAL,
+                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    if (font) {
+        SendMessageW(language_field_, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        if (const auto previous = std::exchange(language_font_, font)) DeleteObject(previous);
+    }
+    const auto& line = document_.line(row);
+    const auto current = to_utf16(fence_language(line));
+    SetWindowTextW(language_field_, current.c_str());
+    SendMessageW(language_field_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(5, 5));
+    language_row_ = row;
+    language_stamp_ = line.stamp;
+    position_language_field();
+    if (language_row_) {
+        SetFocus(language_field_);
+        SendMessageW(language_field_, EM_SETSEL, 0, -1);
+    }
+}
+
+void EditorWindow::position_language_field() {
+    if (!language_row_) return;
     const auto bounds = area();
+    const auto tag = language_tag_bounds(visible_row_y(*language_row_), bounds);
+    if (*language_row_ < top_ || tag.top >= bounds.bottom || tag.right <= tag.left) {
+        close_language_field(true, GetFocus() == language_field_);
+        return;
+    }
+    const auto px = [this](float unit) { return static_cast<int>(unit * scale_ + 0.5f); };
+    const auto bottom = std::min(tag.bottom, bounds.bottom);
+    SetWindowPos(language_field_, HWND_TOP, px(tag.left), px(tag.top), px(tag.right) - px(tag.left),
+                 px(bottom) - px(tag.top), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void EditorWindow::close_language_field(bool apply, bool focus_editor) {
+    const auto row = std::exchange(language_row_, {});
+    if (!row) return;
+    std::wstring value;
+    if (apply) {
+        value.resize(static_cast<std::size_t>(GetWindowTextLengthW(language_field_)) + 1);
+        value.resize(static_cast<std::size_t>(GetWindowTextW(language_field_, value.data(), static_cast<int>(value.size()))));
+    }
+    ShowWindow(language_field_, SW_HIDE);
+    if (focus_editor) SetFocus(window_);
+    if (apply && *row < document_.size() && document_.line(*row).stamp == language_stamp_) {
+        auto edit = fence_language_edit(document_, *row, to_utf8(value));
+        if (edit && selection_.anchor.row != *row && selection_.caret.row != *row &&
+            selection_.caret.row >= top_ && selection_.caret.row - top_ < page_rows()) {
+            edit->selection = selection_;
+        }
+        perform_edit(edit);
+    }
+    refresh();
+}
+
+std::pair<std::size_t, float> EditorWindow::row_at(float y, const Area& bounds) {
     const auto first = first_row_y();
     const auto last = std::max(first, bounds.bottom - 1.0f);
-    auto remaining = std::clamp(y, first, last) - first;
+    const auto target = std::clamp(y, first, last);
+    auto top = first;
     auto row = top_;
-    while (row + 1 < document_.size() && remaining >= row_advance(row)) remaining -= row_advance(row++);
-    return point_in_row(row, x);
+    while (row + 1 < document_.size()) {
+        const auto height = row_advance(row);
+        if (target < top + height) break;
+        top += height;
+        ++row;
+    }
+    return {row, top};
+}
+
+std::optional<EditorWindow::LinkHit> EditorWindow::link_at(float x, float y, const Area& bounds) {
+    if (source_ || panel_open_ || x < bounds.left || x >= bounds.right ||
+        y < first_row_y() || y >= bounds.bottom) return {};
+    const auto [index, top] = row_at(y, bounds);
+    const auto& line = document_.line(index);
+    if (line.block.kind != RowKind::prose || line.text.find('[') == line.text.npos) return {};
+    auto& row = layout(index);
+    if (!row.text || row.projection.pairs.empty() || y >= top + row.height) return {};
+
+    const auto text_x = row_x(row, bounds);
+    const auto text_y = top + row_text_top(row);
+    BOOL trailing{}, inside{};
+    DWRITE_HIT_TEST_METRICS hit{};
+    if (FAILED(row.text->HitTestPoint(x - text_x, y - text_y, &trailing, &inside, &hit)) || !inside) return {};
+    if (const auto* pair = row.projection.link_at(hit.textPosition)) {
+        return LinkHit{index, *pair, {std::max(bounds.left, text_x + hit.left), top + row.height}};
+    }
+    return {};
+}
+
+void EditorWindow::close_link_form(bool restore_focus) {
+#ifdef ZORT_WINUI
+    if (link_form_) {
+        link_form_.reset();
+        KillTimer(window_, link_hover_timer);
+        const bool focused = restore_focus && winui_shell_->link_has_focus();
+        winui_shell_->hide_link();
+        if (focused && GetActiveWindow() == window_) SetFocus(window_);
+    }
+#else
+    (void)restore_focus;
+#endif
+}
+
+#ifdef ZORT_WINUI
+void EditorWindow::hover_link(float x, float y) {
+    if (!winui_shell_ || language_row_ || GetActiveWindow() != window_ ||
+        (link_form_ && (!link_form_->hovering || winui_shell_->link_has_focus()))) return;
+    const auto link = link_at(x, y, area());
+    if (!link) return;
+    if (link_form_ && link_form_->range.begin() == Position{link->row, link->pair.open}) return;
+    if (show_link_form(link, false)) SetTimer(window_, link_hover_timer, 80, nullptr);
+}
+
+void EditorWindow::check_link_hover() {
+    if (!link_form_ || !link_form_->hovering || winui_shell_->link_has_focus()) return;
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    ScreenToClient(window_, &pointer);
+    const bool in_form = winui_shell_->link_contains(pointer);
+    const auto target = in_form ? std::nullopt :
+        link_at(static_cast<float>(pointer.x) / scale_, static_cast<float>(pointer.y) / scale_, area());
+    if (in_form || (target && link_form_->range.begin() == Position{target->row, target->pair.open})) {
+        link_form_->pointer_left.reset();
+        return;
+    }
+    const auto now = Clock::now();
+    auto& left = link_form_->pointer_left;
+    if (!left) left = now;
+    else if (now - *left >= std::chrono::milliseconds(200)) close_link_form();
+}
+#endif
+
+Position EditorWindow::point(float x, float y) {
+    return point_in_row(row_at(y, area()).first, x);
 }
 
 Position EditorWindow::point_in_row(std::size_t index, float x) {
@@ -684,42 +1181,62 @@ void EditorWindow::vertical(int amount, bool extend) {
     vertical_x_ = wanted;
 }
 
-std::size_t EditorWindow::page_rows() const {
-    const auto height = std::max(0.0f, area().bottom - first_row_y());
-    return std::max<std::size_t>(1, static_cast<std::size_t>(height / row_height));
+std::size_t EditorWindow::page_rows() {
+    auto remaining = area().bottom - first_row_y();
+    auto row = top_;
+    for (; row < document_.size(); ++row) {
+        const auto height = row_advance(row);
+        if (remaining < height) break;
+        remaining -= height;
+    }
+    return std::max<std::size_t>(1, row - top_);
+}
+
+std::size_t EditorWindow::page_start(std::size_t last) {
+    auto remaining = area().bottom - first_row_y() - row_advance(last);
+    while (last > 0) {
+        const auto height = row_advance(last - 1);
+        if (remaining < height) break;
+        remaining -= height;
+        --last;
+    }
+    return last;
 }
 
 void EditorWindow::ensure_visible() {
-    const auto caret_row = selection_.caret.row;
-    const auto page = page_rows();
-    if (caret_row < top_) scroll_to(caret_row);
-    if (caret_row >= top_ + page) scroll_to(caret_row - page + 1);
+    const auto target = visual_position(selection_.caret);
+    if (target.row < top_) scroll_to(target.row);
+    else if (target.row - top_ >= page_rows()) scroll_to(page_start(target.row));
 
-    const auto& row = layout(caret_row);
-    const auto offset = row.projection.display_offset(selection_.caret.byte);
+    const auto& row = layout(target.row);
+    const auto offset = row.projection.display_offset(target.byte);
     const auto caret = text_caret(row.text.Get(), offset, row.projection.text.size());
     const auto bounds = area();
-    const auto width = std::max(1.0f, bounds.right - bounds.left - inset * 2.0f);
+    const auto right_padding = row.projection.kind == RowKind::code ? code_padding : 0.0f;
+    const auto width = std::max(1.0f, bounds.right - bounds.left - right_padding);
     const auto position = caret.x + row_x(row, bounds) - text_x(bounds);
     if (position < horizontal_) horizontal_ = std::max(0.0f, position - 12.0f);
     if (position > horizontal_ + width) horizontal_ = position - width + 12.0f;
 }
 
 void EditorWindow::update_scroll() {
+    const auto last_page = page_start(document_.size() - 1);
+    const auto page = document_.size() - last_page;
+    top_ = std::min(top_, last_page);
 #ifdef ZORT_WINUI
     if (winui_shell_) {
-        winui_shell_->set_scroll(top_, document_.size(), page_rows());
+        winui_shell_->set_scroll(top_, document_.size(), page);
         return;
     }
 #endif
     SCROLLINFO info{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS, 0, scroll_int(document_.size() - 1),
-                    static_cast<UINT>(page_rows()), scroll_int(top_), 0};
+                    static_cast<UINT>(page), scroll_int(top_), 0};
     SetScrollInfo(window_, SB_VERT, &info, TRUE);
 }
 
 void EditorWindow::scroll_to(std::size_t row) {
-    const auto page = page_rows();
-    top_ = std::min(row, document_.size() > page ? document_.size() - page : 0);
+    close_link_form(true);
+    top_ = row;
     update_scroll();
     refresh();
 }
@@ -751,14 +1268,25 @@ void EditorWindow::refresh() {
 void EditorWindow::update_title() {
     auto title = path_.empty() ? std::wstring(L"未命名") : path_.filename().wstring();
     if (document_.state() != saved_state_) title += L" *";
+    if (closing_git_) title += L" · 正在完成 Git 操作";
     title += L" — Zort";
+    const auto state = git_.syncing(git_root_) ? GitTitleState::syncing :
+        !git_clean_ ? GitTitleState::hidden : (*git_clean_ ? GitTitleState::clean : GitTitleState::dirty);
+    const auto changed = state != git_title_state_ || title != title_;
+    git_title_state_ = state;
     if (title != title_) {
         title_ = std::move(title);
         SetWindowTextW(window_, title_.c_str());
     }
+    if (changed) refresh_git_badge();
+}
+
+void EditorWindow::refresh_git_badge() {
+    git_badge_.update(window_, title_, git_title_state_);
 }
 
 void EditorWindow::reset_view() {
+    close_link_form(true);
     top_ = 0;
     horizontal_ = 0.0f;
     vertical_x_.reset();
@@ -796,12 +1324,8 @@ void EditorWindow::insert(std::string_view text) {
     auto begin = selection_.begin();
     auto end = selection_.end();
     if (!source_ && begin == end) {
-        auto kind = document_.line(begin.row).block.kind;
-        if (kind == RowKind::fence_close && begin.row > 0) {
-            const auto previous = begin.row - 1;
-            begin = end = {previous, document_.line(previous).text.size()};
-            kind = document_.line(previous).block.kind;
-        }
+        begin = end = visual_position(begin);
+        const auto kind = document_.line(begin.row).block.kind;
         if (kind == RowKind::fence_open) {
             begin.byte = end.byte = document_.line(begin.row).text.size();
             std::string with_line(document_.newline());
@@ -826,6 +1350,12 @@ void EditorWindow::erase(bool forward) {
         return;
     }
     const auto here = selection_.caret;
+    if (!source_ && !forward) {
+        if (const auto edit = empty_code_block_backspace(document_, visual_position(here))) {
+            perform_edit(edit);
+            return;
+        }
+    }
     if (!source_ && is_fence(document_.line(here.row).block.kind)) return;
     const auto next = adjacent(here, forward);
     if (next == here) return;
@@ -897,15 +1427,109 @@ void EditorWindow::clipboard_paste() {
     if (!text.empty()) insert(text);
 }
 
-bool EditorWindow::load(const std::filesystem::path& path) {
+void EditorWindow::open_initial_document(const WindowSession& session, const std::filesystem::path& requested_file) {
+    std::error_code error;
+    if (!session.workspace.empty() && std::filesystem::is_directory(session.workspace, error)) {
+        set_workspace(session.workspace);
+    }
+    if (!requested_file.empty()) load(requested_file);
+    else if (!session.file.empty()) load(session.file, FileOpen::session_restore);
+    ready_for_git_ = true;
+    startup_pull_ = git_repository(workspace_);
+    git_root_ = startup_pull_;
+    if (!startup_pull_.empty()) {
+        git_.pull(window_, startup_pull_);
+        update_title();
+    }
+}
+
+void EditorWindow::process_git_results() {
+    if (displaying_git_notice_) return;
+    displaying_git_notice_ = true;
+    for (auto results = git_.take_results(); !results.empty(); results = git_.take_results()) {
+        for (const auto& result : results) {
+            const bool pulled = result.operation == GitWorkspace::Operation::pull;
+            if (workspace_name_equal(git_root_.native(), result.repository.native())) {
+                git_clean_ = result.clean;
+                update_title();
+            }
+            if (pulled) {
+                startup_pull_.clear();
+                update_title();
+                if (result.error.empty() && !closing_git_) {
+                    const auto current_repo = git_repository(workspace_);
+                    if (workspace_name_equal(current_repo.native(), result.repository.native())) {
+                        set_workspace(workspace_);
+                        sync_workspace(false);
+                    }
+                    if (!composing_ && !language_row_ && document_.state() == saved_state_ &&
+                        workspace_relative(result.repository, path_) && file_stamp_ != zort::file_stamp(path_)) {
+                        load(path_, FileOpen::session_restore);
+                    }
+                }
+            }
+            if (result.error.empty() && !result.other_staged) continue;
+
+            std::wstring notice;
+            if (!result.error.empty()) {
+                switch (result.operation) {
+                case GitWorkspace::Operation::pull: notice = L"Git 拉取失败。"; break;
+                case GitWorkspace::Operation::commit: notice = L"Git 提交或状态检查失败。"; break;
+                case GitWorkspace::Operation::status: notice = L"Git 状态检查失败。"; break;
+                }
+                notice += L"\n请手动修复仓库的 Git 冲突或配置后重试。\n\n";
+            }
+            if (result.other_staged) {
+                notice += L"仓库还有其他暂存文件，请手动处理这些暂存内容。\n\n";
+            }
+            notice += L"仓库：" + result.repository.native();
+            if (!result.error.empty()) notice += L"\n\n" + result.error;
+            const auto now = Clock::now();
+            if (notice == last_git_notice_ && now - last_git_notice_at_ < std::chrono::seconds(5)) continue;
+            last_git_notice_ = notice;
+            MessageBoxW(window_, notice.c_str(), L"Zort · Git", MB_OK | MB_ICONWARNING);
+            last_git_notice_at_ = Clock::now();
+        }
+    }
+    displaying_git_notice_ = false;
+    if (closing_git_ && !git_.flush()) close_window();
+}
+
+void EditorWindow::refresh_git_status(bool force) {
+    if (!ready_for_git_ || closing_git_) return;
+    auto repository = git_repository(workspace_);
+    if (!workspace_name_equal(git_root_.native(), repository.native())) {
+        git_root_ = std::move(repository);
+        git_clean_.reset();
+        update_title();
+        force = true;
+    }
+    if (force && !git_root_.empty() && !workspace_name_equal(git_root_.native(), startup_pull_.native())) {
+        git_.status(window_, git_root_);
+    }
+}
+
+void EditorWindow::close_window() {
+    save_window_session(window_, workspace_, path_, last_maximized_);
+#ifdef ZORT_WINUI
+    if (winui_shell_) winui_shell_->close();
+#endif
+    DestroyWindow(window_);
+}
+
+bool EditorWindow::load(const std::filesystem::path& path, FileOpen mode) {
     const auto start = Clock::now();
     const auto file = read_file(path);
     if (!file) {
-        MessageBoxW(window_, L"无法读取文件。请检查文件权限，或确认文件未在读取时被替换。", L"Zort", MB_OK | MB_ICONERROR);
+        if (mode == FileOpen::explicit_request) {
+            MessageBoxW(window_, L"无法读取文件。请检查文件权限，或确认文件未在读取时被替换。", L"Zort", MB_OK | MB_ICONERROR);
+        }
         return false;
     }
     if (!document_.reset(file->bytes)) {
-        MessageBoxW(window_, L"请选择有效的 UTF-8 文本文件。", L"Zort", MB_OK | MB_ICONERROR);
+        if (mode == FileOpen::explicit_request) {
+            MessageBoxW(window_, L"请选择有效的 UTF-8 文本文件。", L"Zort", MB_OK | MB_ICONERROR);
+        }
         return false;
     }
     std::error_code ec;
@@ -916,7 +1540,7 @@ bool EditorWindow::load(const std::filesystem::path& path) {
     opened_at_ = start;
     edited_at_.reset();
     reset_view();
-    sync_workspace();
+    sync_workspace(mode == FileOpen::explicit_request || workspace_.empty());
     return true;
 }
 
@@ -926,6 +1550,12 @@ bool EditorWindow::save(bool as) {
         const auto name = path_.empty() ? (workspace_ / L"未命名.md").wstring() : path_.wstring();
         path = choose_file(window_, true, name);
         if (path.empty()) return false;
+    }
+    std::error_code path_error;
+    const auto absolute = std::filesystem::absolute(path, path_error).lexically_normal();
+    if (!startup_pull_.empty() && !path_error && workspace_relative(startup_pull_, absolute)) {
+        MessageBoxW(window_, L"此仓库正在拉取 Git 更新，请在拉取完成后保存。", L"Zort · Git", MB_OK | MB_ICONINFORMATION);
+        return false;
     }
     const auto expected = !as && !path_.empty() ? file_stamp_ : zort::file_stamp(path);
     const auto result = write_file(path, document_.bytes(), expected);
@@ -944,8 +1574,17 @@ bool EditorWindow::save(bool as) {
     saved_state_ = document_.state();
     update_title();
     if (changed_path) {
+        cache_.clear();
         if (!workspace_.empty()) set_workspace(workspace_);
         sync_workspace();
+        refresh();
+    }
+    if (!path_error && workspace_relative(workspace_, absolute)) {
+        const auto repository = git_repository(workspace_);
+        if (const auto relative = workspace_relative(repository, absolute)) {
+            git_.saved(window_, repository, *relative);
+            update_title();
+        }
     }
     return true;
 }
@@ -967,11 +1606,13 @@ void EditorWindow::toggle_source() {
 #ifdef ZORT_WINUI
     if (winui_shell_) winui_shell_->set_view(source_, sidebar_open_);
 #endif
+    update_scroll();
     ensure_visible();
     refresh();
 }
 
 void EditorWindow::command(UINT id) {
+    if (id != insert_link) close_link_form(true);
     switch (id) {
     case new_file:
         if (maybe_save()) {
@@ -1118,6 +1759,7 @@ void EditorWindow::character(wchar_t ch) {
 }
 
 void EditorWindow::start_composition() {
+    if (selection_.empty()) selection_.anchor = selection_.caret = visual_position(selection_.caret);
     composing_ = true;
     composition_.clear();
     composition_cursor_ = 0;

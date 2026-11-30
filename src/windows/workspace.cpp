@@ -25,7 +25,7 @@ bool contains(const D2D1_RECT_F& box, float x, float y) {
 }
 
 D2D1_RECT_F folder_button(float sidebar) {
-    return {15, 75, sidebar - 15, 111};
+    return {12, sidebar_open_folder_top, sidebar - 12, sidebar_open_folder_top + 36};
 }
 
 D2D1_RECT_F new_note_button(float bottom) {
@@ -276,7 +276,6 @@ void EditorWindow::draw_sidebar(HDC dc, const Area& a) {
     fill(0, 0, a.sidebar, height, RGB(241, 243, 250));
     fill(a.sidebar - 1, 0, a.sidebar, height, RGB(222, 224, 237));
     fill(13, footer, a.sidebar - 13, footer + 1, RGB(222, 224, 237));
-    label(18, 18, L"工作区", RGB(32, 38, 60));
     if (workspace_.empty()) {
         const auto button = folder_button(a.sidebar);
         draw_button(button, open_folder, RGB(230, 226, 249));
@@ -291,6 +290,7 @@ void EditorWindow::draw_sidebar(HDC dc, const Area& a) {
 
 float EditorWindow::row_x(const Layout& row, const Area& a) const {
     auto x = text_x(a);
+    if (row.projection.kind == RowKind::code) x += code_padding;
     if (row.projection.paragraph.kind != ParagraphKind::text && row.projection.paragraph.kind != ParagraphKind::rule) {
         x += 27.0f + static_cast<float>(std::min<std::size_t>(row.projection.paragraph.indent, 24)) * 7;
     }
@@ -298,7 +298,7 @@ float EditorWindow::row_x(const Layout& row, const Area& a) const {
     if (row.projection.alignment != TextAlignment::left && row.text) {
         DWRITE_TEXT_METRICS metrics{};
         if (SUCCEEDED(row.text->GetMetrics(&metrics))) {
-            const auto free = std::max(0.0f, a.right - text_x(a) - horizontal_ - 14.0f - metrics.width);
+            const auto free = std::max(0.0f, a.right - a.left - metrics.width);
             x += row.projection.alignment == TextAlignment::center ? free / 2 : free;
         }
     }
@@ -324,7 +324,7 @@ void EditorWindow::draw_block(const Layout& row, const Area& a, float y, float x
     const auto kind = row.projection.paragraph.kind;
     if (kind == ParagraphKind::text) return;
     if (kind == ParagraphKind::rule) {
-        ctx->DrawLine({a.left + 14, y + 19}, {a.right - 14, y + 19}, canvas_.brush(border), 1.5f);
+        ctx->DrawLine({a.left, y + 19}, {a.right, y + 19}, canvas_.brush(border), 1.5f);
         return;
     }
     if (kind == ParagraphKind::callout) {
@@ -359,11 +359,57 @@ void EditorWindow::draw_block(const Layout& row, const Area& a, float y, float x
     }
 }
 
+void EditorWindow::draw_code_text(Layout& row, std::size_t index, float x, float y) {
+    const auto ctx = canvas_.context();
+    const auto device = canvas_.device_generation();
+    const auto state = document_.state();
+    if (device != code_device_) {
+        code_brushes_ = {};
+        code_device_ = device;
+    }
+    if (row.code_state != state || row.code_device != device) {
+        row.text->SetDrawingEffect(nullptr, {0, static_cast<UINT32>(row.projection.text.size())});
+        constexpr D2D1_COLOR_F palette[]{
+            {.42f, .21f, .66f, 1}, // Keyword
+            {.59f, .19f, .16f, 1}, // String, character and regular expression
+            {.11f, .37f, .62f, 1}, // Number
+            {.24f, .38f, .29f, 1}, // Comment
+            {.54f, .28f, .11f, 1}, // Directive
+            {.02f, .32f, .68f, 1}, // Function or method
+            {.08f, .38f, .42f, 1}, // Variable or parameter
+            {.29f, .32f, .50f, 1}, // Property or object key
+            {.57f, .31f, .05f, 1}, // JavaScript built-in or web API
+        };
+        static_assert(std::size(palette) == static_cast<std::size_t>(CodeColor::count) - 1);
+        const auto& line = document_.line(index);
+        const auto colors = highlighting_.colors(document_, index);
+        for (std::size_t start = 0; start < colors.size();) {
+            const auto color = colors[start];
+            auto end = start + 1;
+            while (end < colors.size() && colors[end] == color) ++end;
+            if (color != CodeColor::plain) {
+                const auto i = static_cast<std::size_t>(color) - 1;
+                auto& brush = code_brushes_[i];
+                if (!brush) ctx->CreateSolidColorBrush(palette[i], brush.GetAddressOf());
+                const auto first = row.projection.display_offset(line.block.content_begin + start);
+                const auto last = row.projection.display_offset(line.block.content_begin + end);
+                if (brush && first < last) {
+                    row.text->SetDrawingEffect(brush.Get(),
+                                              {static_cast<UINT32>(first), static_cast<UINT32>(last - first)});
+                }
+            }
+            start = end;
+        }
+        row.code_state = state;
+        row.code_device = device;
+    }
+    ctx->DrawTextLayout({x, y}, row.text.Get(), canvas_.brush(ink), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+}
+
 void EditorWindow::draw_styled_text(const Layout& row, float x, float y) {
     const auto ctx = canvas_.context();
-    constexpr D2D1_COLOR_F colors[]{{.706f, .137f, .26f, 1}, {.141f, .388f, .67f, 1}, {.13f, .45f, .325f, 1}, accent};
-    constexpr unsigned color_styles[]{text_red, text_blue, text_green, hyperlink | image_label};
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushes[std::size(colors)];
+    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>, text_colors.size() + 1> brushes;
+    constexpr unsigned effects = text_color_mask | hyperlink | image_label;
     for (const auto& run : row.projection.runs) {
         const DWRITE_TEXT_RANGE range{static_cast<UINT32>(run.start), static_cast<UINT32>(run.length)};
         if (run.style & highlight) {
@@ -377,15 +423,17 @@ void EditorWindow::draw_styled_text(const Layout& row, float x, float y) {
                 }
             }
         }
-        for (std::size_t i = 0; i < std::size(color_styles); ++i) {
-            if (!(run.style & color_styles[i])) continue;
-            if (!brushes[i]) ctx->CreateSolidColorBrush(colors[i], &brushes[i]);
-            row.text->SetDrawingEffect(brushes[i].Get(), range);
-            break;
+        if (!(run.style & effects)) continue;
+        const auto color = std::ranges::find(text_colors, run.style & text_color_mask, &TextColor::style);
+        const auto index = static_cast<std::size_t>(color - text_colors.begin());
+        if (!brushes[index]) {
+            const auto paint = color == text_colors.end() ? accent
+                : color->style == text_default ? ink : D2D1::ColorF(color->rgb());
+            ctx->CreateSolidColorBrush(paint, &brushes[index]);
         }
+        row.text->SetDrawingEffect(brushes[index].Get(), range);
     }
     ctx->DrawTextLayout({x, y}, row.text.Get(), canvas_.brush(ink), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-    constexpr unsigned effects = text_red | text_blue | text_green | hyperlink | image_label;
     for (const auto& run : row.projection.runs) if (run.style & effects) {
         row.text->SetDrawingEffect(nullptr, {static_cast<UINT32>(run.start), static_cast<UINT32>(run.length)});
     }
@@ -540,7 +588,8 @@ void EditorWindow::resize_workspace() {
     const auto right = static_cast<LONG>(a.width_px);
     const LONG top = using_winui_shell() ? px(body_top()) : 0;
     const auto bottom = static_cast<LONG>(a.height_px);
-    if (render_host_) MoveWindow(render_host_, left, top, std::max(0L, right - left), std::max(0L, bottom - top), TRUE);
+    if (render_host_) SetWindowPos(render_host_, nullptr, left, top, std::max(0L, right - left),
+                                   std::max(0L, bottom - top), SWP_NOZORDER | SWP_NOACTIVATE);
 #ifdef ZORT_WINUI
     if (winui_shell_) {
         RECT client{};
@@ -576,11 +625,11 @@ void EditorWindow::resize_workspace() {
             tree_icons_ = icons;
         }
     }
-    TreeView_SetItemHeight(tree_, px(32));
-    TreeView_SetIndent(tree_, px(15));
+    TreeView_SetItemHeight(tree_, px(36));
+    TreeView_SetIndent(tree_, px(12));
     if (!a.sidebar || workspace_.empty()) { ShowWindow(tree_, SW_HIDE); return; }
-    MoveWindow(tree_, px(9), px(sidebar_header + 6), px(a.sidebar - 18),
-               px(std::max(0.0f, a.bottom - sidebar_header - sidebar_footer - 10)), TRUE);
+    MoveWindow(tree_, px(4), px(6), px(a.sidebar - 12),
+               px(std::max(0.0f, a.bottom - sidebar_footer - 10)), TRUE);
     ShowWindow(tree_, SW_SHOWNA);
 }
 
@@ -645,6 +694,7 @@ LRESULT EditorWindow::tree_notify(NMHDR* event) {
 
 void EditorWindow::set_workspace(std::filesystem::path root) {
     workspace_ = std::move(root);
+    refresh_git_status();
 #ifdef ZORT_WINUI
     if (winui_shell_) {
         winui_shell_->set_workspace(workspace_);
@@ -663,11 +713,11 @@ void EditorWindow::set_workspace(std::filesystem::path root) {
     refresh();
 }
 
-void EditorWindow::sync_workspace() {
+void EditorWindow::sync_workspace(bool use_file_folder) {
     std::optional<std::filesystem::path> relative;
     if (!path_.empty()) {
         relative = workspace_relative(workspace_, path_);
-        if (!relative) {
+        if (!relative && use_file_folder) {
             set_workspace(path_.parent_path());
             relative = workspace_relative(workspace_, path_);
         }

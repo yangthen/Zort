@@ -40,7 +40,9 @@ bool Canvas::create_device(HWND window, UINT width, UINT height) {
     factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
     width_ = width;
     height_ = height;
-    return SUCCEEDED(context_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black), &brush_));
+    if (FAILED(context_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black), &brush_))) return false;
+    ++device_generation_;
+    return true;
 }
 
 bool Canvas::resize_target(UINT width, UINT height, float dpi) {

@@ -5,10 +5,31 @@
 #include <unordered_map>
 #include <utility>
 
+#include "CharacterCategory.h"
+
 namespace zort {
 namespace {
 
-bool whitespace(char ch) { return ch == ' ' || ch == '\t'; }
+enum class InlineBoundary { text, space, punctuation };
+
+InlineBoundary inline_boundary(std::string_view text, std::size_t at) {
+    const auto byte = static_cast<unsigned char>(text[at]);
+    if (byte < 0x80) {
+        if (byte == ' ' || byte == '\t' || byte == '\f') return InlineBoundary::space;
+        return ascii_punctuation(text[at]) ? InlineBoundary::punctuation : InlineBoundary::text;
+    }
+    const auto category = Lexilla::CategoriseCharacter(static_cast<int>(read_utf8(text, at).value));
+    if (category == Lexilla::ccZs) return InlineBoundary::space;
+    if (category >= Lexilla::ccPc && category <= Lexilla::ccSo) return InlineBoundary::punctuation;
+    return InlineBoundary::text;
+}
+
+InlineBoundary before_delimiter(std::string_view text, std::size_t begin, std::size_t at) {
+    if (at == begin) return InlineBoundary::space;
+    --at;
+    while (at > begin && (static_cast<unsigned char>(text[at]) & 0xc0) == 0x80) --at;
+    return inline_boundary(text, at);
+}
 
 struct Token {
     std::size_t start;
@@ -79,14 +100,14 @@ std::vector<DelimiterPair> inline_pairs(std::string_view text, std::size_t begin
 
         const auto length = token.end - token.start;
         if (length > 3 || (token.marker == '~' && length != 2)) continue;
-        const char before = token.start == begin ? ' ' : text[token.start - 1];
-        const char after = token.end == end ? ' ' : text[token.end];
-        const bool left = !whitespace(after) &&
-                          (!ascii_punctuation(after) || whitespace(before) || ascii_punctuation(before));
-        const bool right = !whitespace(before) &&
-                           (!ascii_punctuation(before) || whitespace(after) || ascii_punctuation(after));
-        const bool can_open = left && (token.marker == '*' || !right || ascii_punctuation(before));
-        const bool can_close = right && (token.marker == '*' || !left || ascii_punctuation(after));
+        const auto before = before_delimiter(text, begin, token.start);
+        const auto after = token.end == end ? InlineBoundary::space : inline_boundary(text, token.end);
+        const bool left = after != InlineBoundary::space &&
+                          (after != InlineBoundary::punctuation || before != InlineBoundary::text);
+        const bool right = before != InlineBoundary::space &&
+                           (before != InlineBoundary::punctuation || after != InlineBoundary::text);
+        const bool can_open = left && (token.marker != '_' || !right || before == InlineBoundary::punctuation);
+        const bool can_close = right && (token.marker != '_' || !left || after == InlineBoundary::punctuation);
         if (can_close && !open.empty() && open.back().marker == token.marker &&
             open.back().end - open.back().start == length && open.back().end < token.start) {
             const auto start = open.back();
@@ -108,9 +129,6 @@ struct InlineTag {
 
 constexpr std::array tags{
     InlineTag{"<u>", "</u>", underline}, InlineTag{"<mark>", "</mark>", highlight},
-    InlineTag{"<span style=\"color:#b42342\">", "</span>", text_red},
-    InlineTag{"<span style=\"color:#2463ab\">", "</span>", text_blue},
-    InlineTag{"<span style=\"color:#217353\">", "</span>", text_green}
 };
 
 void extra_pairs(std::string_view text, std::size_t begin, std::size_t end, std::vector<DelimiterPair>& pairs) {
@@ -118,7 +136,13 @@ void extra_pairs(std::string_view text, std::size_t begin, std::size_t end, std:
     std::vector<DelimiterPair> code;
     for (const auto& pair : pairs) if (pair.style == monospace) code.push_back(pair);
     std::vector<DelimiterPair> extras;
-    std::vector<std::pair<std::size_t, const InlineTag*>> open;
+    struct OpenTag {
+        std::size_t start;
+        std::size_t content;
+        std::string_view close;
+        unsigned style;
+    };
+    std::vector<OpenTag> open;
     std::size_t next_code = 0;
     bool escaped = false;
     for (auto at = begin; at < end; ++at) {
@@ -132,17 +156,29 @@ void extra_pairs(std::string_view text, std::size_t begin, std::size_t end, std:
         if (text[at] == '\\') { escaped = true; continue; }
         if (text[at] == '<') {
             const auto tail = text.substr(at, end - at);
-            if (!open.empty() && tail.starts_with(open.back().second->close)) {
-                const auto [start, tag] = open.back();
+            if (!open.empty() && tail.starts_with(open.back().close)) {
+                const auto tag = open.back();
                 open.pop_back();
-                const auto close = at + tag->close.size();
-                extras.push_back({start, start + tag->open.size(), at, close, tag->style});
+                const auto close = at + tag.close.size();
+                extras.push_back({tag.start, tag.content, at, close, tag.style});
                 at = close - 1;
                 continue;
             }
+            if (tail.starts_with(text_color_open)) {
+                const auto value = tail.substr(text_color_open.size());
+                const auto color = std::ranges::find_if(text_colors, [value](const TextColor& entry) {
+                    return value.starts_with(entry.css) && value.substr(entry.css.size()).starts_with(text_color_open_end);
+                });
+                if (color != text_colors.end()) {
+                    const auto content = at + text_color_open.size() + color->css.size() + text_color_open_end.size();
+                    open.push_back({at, content, text_color_close, color->style});
+                    at = content - 1;
+                    continue;
+                }
+            }
             for (const auto& tag : tags) {
                 if (tail.starts_with(tag.open)) {
-                    open.emplace_back(at, &tag);
+                    open.push_back({at, at + tag.open.size(), tag.close, tag.style});
                     at += tag.open.size() - 1;
                     break;
                 }
@@ -155,7 +191,8 @@ void extra_pairs(std::string_view text, std::size_t begin, std::size_t end, std:
         for (; bracket < end && text[bracket] != '[' && text[bracket] != ']'; ++bracket) {
             if (text[bracket] == '\\' && bracket + 1 < end) ++bracket;
         }
-        if (bracket >= end || text[bracket] != ']' || bracket == label || bracket + 1 >= end || text[bracket + 1] != '(') continue;
+        if (bracket >= end || text[bracket] != ']' || (!image && bracket == label) ||
+            bracket + 1 >= end || text[bracket + 1] != '(') continue;
         auto close = bracket + 2;
         unsigned depth = 1;
         for (; close < end; ++close) {
@@ -229,6 +266,34 @@ std::size_t Projection::source_offset(std::size_t display, bool right) const {
     return right ? edge.right : edge.left;
 }
 
+const DelimiterPair* Projection::link_at(std::size_t display) const {
+    if (display >= text.size()) return nullptr;
+    const auto source = source_offset(display, true);
+    const auto it = std::ranges::find_if(pairs, [&](const auto& pair) {
+        return pair.style == hyperlink && source >= pair.begin && source < pair.end;
+    });
+    return it == pairs.end() ? nullptr : &*it;
+}
+
+LinkDestination scan_link_destination(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t");
+    if (first == text.npos) return {};
+    text.remove_prefix(first);
+    const bool angled = text.front() == '<';
+    const std::size_t begin = angled ? 1 : 0;
+    auto end = begin;
+    for (; end < text.size(); ++end) {
+        const auto ch = text[end];
+        if (ch == '\\' && end + 1 < text.size() && ascii_punctuation(text[end + 1])) {
+            ++end;
+        } else if (angled ? ch == '>' : (ch == ' ' || ch == '\t')) {
+            break;
+        }
+    }
+    if (angled && end == text.size()) return {};
+    return {text.substr(begin, end - begin), text.substr(end + begin)};
+}
+
 std::pair<std::size_t, std::size_t> Projection::expand_deletion(std::size_t begin, std::size_t end) const {
     for (const auto& pair : pairs) {
         if (begin <= pair.begin && end >= pair.end) {
@@ -292,14 +357,37 @@ Projection project(const SourceLine& line, bool source_mode, bool table_header) 
     auto mark = marks.begin();
     int style_counts[11]{};
     unsigned style = 0;
+    std::vector<unsigned> active_colors;
+    std::size_t image_open = 0;
     for (auto at = heading.begin; at < heading.end;) {
         if (mark != marks.end() && at == mark->start) {
-            for (unsigned bit = 0; bit < std::size(style_counts); ++bit) {
-                const auto flag = 1u << bit;
-                if (!(mark->style & flag)) continue;
-                style_counts[bit] += mark->direction;
-                if (style_counts[bit] > 0) style |= flag;
-                else style &= ~flag;
+            if (mark->style == image_label) {
+                if (mark->direction > 0) {
+                    image_open = mark->start;
+                    result.images.push_back({result.text.size()});
+                } else {
+                    auto& image = result.images.back();
+                    if (image.start == result.text.size()) {
+                        append_scalar(result, U'▧', image_open, mark->end);
+                        result.runs.push_back({image.start, 1, style});
+                    }
+                    image.length = result.text.size() - image.start;
+                    image.target_begin = mark->start + 2;
+                    image.target_end = mark->end - 1;
+                }
+            }
+            if (mark->style & text_color_mask) {
+                if (mark->direction > 0) active_colors.push_back(mark->style);
+                else if (!active_colors.empty()) active_colors.pop_back();
+                style = (style & ~text_color_mask) | (active_colors.empty() ? 0u : active_colors.back());
+            } else {
+                for (unsigned bit = 0; bit < std::size(style_counts); ++bit) {
+                    const auto flag = 1u << bit;
+                    if (!(mark->style & flag)) continue;
+                    style_counts[bit] += mark->direction;
+                    if (style_counts[bit] > 0) style |= flag;
+                    else style &= ~flag;
+                }
             }
             at = mark->end;
             ++mark;

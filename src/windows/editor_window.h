@@ -1,9 +1,13 @@
 #pragma once
 
-#include "editor/projection.h"
+#include "editor/code_highlighting.h"
 #include "editor/commands.h"
+#include "editor/projection.h"
 #include "windows/canvas.h"
 #include "windows/files.h"
+#include "windows/git_title_badge.h"
+#include "windows/git_workspace.h"
+#include "windows/images.h"
 #include "windows/workspace.h"
 #ifdef ZORT_WINUI
 #include "windows/winui_shell.h"
@@ -12,19 +16,35 @@
 #include <commctrl.h>
 #include <commdlg.h>
 
+#include <array>
 #include <chrono>
 #include <unordered_map>
+#include <utility>
 
 namespace zort {
+
+struct WindowSession;
 
 class EditorWindow {
 public:
     LRESULT dispatch(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
-    bool load(const std::filesystem::path& path);
+    void open_initial_document(const WindowSession& session, const std::filesystem::path& requested_file);
     bool pre_translate(MSG& message);
 
 private:
+    enum class FileOpen { explicit_request, session_restore };
+
+    static constexpr float code_padding = 12.0f;
+
     using Clock = std::chrono::steady_clock;
+
+    struct InlinePicture {
+        std::shared_ptr<ImageAsset> asset;
+        Microsoft::WRL::ComPtr<IDWriteInlineObject> box;
+        DWRITE_TEXT_RANGE range;
+        float width;
+        float height;
+    };
 
     struct Layout {
         std::uint64_t stamp{};
@@ -32,6 +52,15 @@ private:
         Projection projection;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> text;
         std::vector<UINT32> clusters;
+        std::vector<D2D1_RECT_F> inline_code_bounds;
+        std::vector<InlinePicture> pictures;
+        std::uint64_t image_revision{};
+        float image_width{};
+        float image_height{};
+        float height{};
+        bool images_requested{};
+        std::uint64_t code_state{};
+        std::uint64_t code_device{};
     };
 
     struct Area {
@@ -50,6 +79,22 @@ private:
         float height;
     };
 
+    struct LinkHit {
+        std::size_t row;
+        DelimiterPair pair;
+        D2D1_POINT_2F anchor;
+    };
+
+#ifdef ZORT_WINUI
+    struct LinkForm {
+        Selection range;
+        std::optional<LinkHit> link;
+        std::uint64_t revision;
+        std::optional<Clock::time_point> pointer_left;
+        bool hovering;
+    };
+#endif
+
     struct Control {
         D2D1_RECT_F bounds;
         UINT command;
@@ -66,13 +111,20 @@ private:
     void character(wchar_t ch);
     void paint();
     void paint_document();
-    void draw_row(std::size_t row, float y, const Area& area);
+    void draw_row(std::size_t row, float y, float height, const Area& area, Position caret);
+    void draw_pictures(IDWriteTextLayout* text, std::span<const InlinePicture> pictures, float x, float y);
     void draw_selection(const Layout& row, std::size_t index, float x, float y, const Area& area);
-    void draw_composition(Layout& row, float x, float y, ID2D1SolidColorBrush* brush);
+    void draw_composition(const Layout& row, float x, float y);
     void draw_chrome(const Area&);
     void draw_sidebar(HDC, const Area&);
     void draw_block(const Layout&, const Area&, float y, float x);
     void draw_styled_text(const Layout&, float x, float y);
+    void draw_code_text(Layout&, std::size_t row, float x, float y);
+    D2D1_RECT_F language_tag_bounds(float y, const Area& bounds) const;
+    std::optional<std::size_t> language_tag_at(float x, float y, const Area& bounds);
+    void open_language_field(std::size_t row);
+    void position_language_field();
+    void close_language_field(bool apply, bool focus_editor = false);
     std::vector<Control> toolbar(const Area&) const;
     D2D1_RECT_F panel_bounds(const Area&) const;
     std::vector<Control> panel_controls(const Area&) const;
@@ -88,24 +140,36 @@ private:
     static LRESULT CALLBACK render_host_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     LRESULT tree_notify(NMHDR* event);
     void resize_workspace();
+    void resize_sidebar(float width);
     void set_workspace(std::filesystem::path root);
-    void sync_workspace();
+    void sync_workspace(bool use_file_folder = true);
     void fill_tree(HTREEITEM parent, const std::filesystem::path& path);
     void find_next();
-    void insert_hyperlink(std::wstring_view target, const std::string& fallback = "链接文字");
+    std::optional<LinkHit> link_at(float x, float y, const Area& bounds);
+    void open_hyperlink(const LinkHit& link);
+    void insert_hyperlink(std::wstring_view target, std::string_view fallback);
+    void close_link_form(bool restore_focus = false);
+#ifdef ZORT_WINUI
+    bool show_link_form(std::optional<LinkHit> link, bool focus);
+    void accept_link_form();
+    void hover_link(float x, float y);
+    void check_link_hover();
+#endif
     void perform_edit(const std::optional<TextEdit>& edit);
     void toggle_task(std::size_t row);
     Area area() const;
     float text_x(const Area& area) const;
     float row_x(const Layout& row, const Area& area) const;
-    float row_advance(std::size_t row) const;
-    float visible_row_y(std::size_t row) const;
+    float row_advance(std::size_t row, bool request_images = false);
+    float visible_row_y(std::size_t row);
+    Position visual_position(Position position) const;
     float row_text_top(const Layout& row) const;
-    Layout& layout(std::size_t row);
+    Layout& layout(std::size_t row, bool request_images = false);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> make_layout(const Projection& projection,
                                                         std::wstring_view text) const;
     CaretPoint text_caret(IDWriteTextLayout* layout, std::size_t at, std::size_t length) const;
     Position point(float x, float y);
+    std::pair<std::size_t, float> row_at(float y, const Area& bounds);
     Position point_in_row(std::size_t row, float x);
     void trim_cache(std::size_t visible_end);
 
@@ -116,9 +180,11 @@ private:
     void update_scroll();
     void scroll_to(std::size_t first);
     void scroll_window(UINT command);
-    std::size_t page_rows() const;
+    std::size_t page_rows();
+    std::size_t page_start(std::size_t last);
     void refresh();
     void update_title();
+    void refresh_git_badge();
 
     void reset_view();
     void replace(Position begin, Position end, std::string_view text, std::optional<Selection> result = {});
@@ -127,8 +193,12 @@ private:
     void undo(bool redo);
     void clipboard_copy(bool cut);
     void clipboard_paste();
+    bool load(const std::filesystem::path& path, FileOpen mode = FileOpen::explicit_request);
     bool maybe_save();
     bool save(bool as);
+    void process_git_results();
+    void refresh_git_status(bool force = false);
+    void close_window();
     void toggle_source();
     void start_composition();
     void read_composition(LPARAM changes);
@@ -140,12 +210,24 @@ private:
     HWND render_host_{};
     HWND tree_{};
     HWND find_window_{};
+    HWND language_field_{};
+    HFONT language_font_{};
+    std::optional<std::size_t> language_row_;
+    std::uint64_t language_stamp_{};
     HIMAGELIST tree_icons_{};
     HFONT tree_font_{};
     UINT find_message_{};
     FINDREPLACEW find_{};
     wchar_t search_[256]{};
     std::filesystem::path workspace_;
+    GitWorkspace git_;
+    GitTitleBadge git_badge_;
+    GitTitleState git_title_state_{};
+    std::filesystem::path git_root_;
+    std::optional<bool> git_clean_;
+    std::filesystem::path startup_pull_;
+    std::wstring last_git_notice_;
+    Clock::time_point last_git_notice_at_{};
     Canvas canvas_;
     Document document_;
     Selection selection_{};
@@ -153,6 +235,11 @@ private:
     std::optional<FileStamp> file_stamp_;
     std::uint64_t saved_state_{};
     std::unordered_map<std::size_t, Layout> cache_;
+    ImageCache images_;
+    CodeHighlighting highlighting_;
+    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>, static_cast<std::size_t>(CodeColor::count) - 1>
+        code_brushes_;
+    std::uint64_t code_device_{};
     Microsoft::WRL::ComPtr<IDWriteTextFormat> normal_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> mono_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> note_;
@@ -173,11 +260,19 @@ private:
     bool focused_{};
     bool caret_visible_{true};
     bool dragging_{};
+    std::optional<Position> pressed_link_;
+    POINT link_press_point_{};
     bool composing_{};
     bool tracing_{};
     bool trace_presents_{};
     bool retry_device_{};
     bool sidebar_open_{true};
+    std::optional<float> sidebar_width_;
+    std::optional<float> sidebar_drag_offset_;
+    bool last_maximized_{};
+    bool closing_git_{};
+    bool displaying_git_notice_{};
+    bool ready_for_git_{};
     bool tree_sync_{};
     bool panel_open_{};
     bool suppress_popup_return_{};
@@ -186,6 +281,7 @@ private:
     std::size_t panel_focus_{};
 #ifdef ZORT_WINUI
     std::unique_ptr<WinUiShell> winui_shell_;
+    std::optional<LinkForm> link_form_;
 #endif
 };
 

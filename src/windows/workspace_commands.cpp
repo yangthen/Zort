@@ -1,5 +1,6 @@
 #include "windows/editor_window.h"
 
+#include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -34,29 +35,44 @@ std::filesystem::path pick_path(HWND owner, bool folder, const std::filesystem::
 }
 
 constexpr WORD link_field = 501;
+constexpr WORD link_text_field = 502;
+
+struct LinkFields {
+    std::wstring text;
+    std::wstring address;
+};
 
 INT_PTR CALLBACK link_dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         SetWindowLongPtrW(window, DWLP_USER, lparam);
-        SetFocus(GetDlgItem(window, link_field));
-        SendDlgItemMessageW(window, link_field, EM_SETLIMITTEXT, 4095, 0);
+        const auto& fields = *reinterpret_cast<const LinkFields*>(lparam);
+        SetDlgItemTextW(window, link_text_field, fields.text.c_str());
+        SetDlgItemTextW(window, link_field, fields.address.c_str());
+        SetFocus(GetDlgItem(window, fields.text.empty() ? link_text_field : link_field));
         return FALSE;
     }
     if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
     if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
-        wchar_t data[4096]{};
-        if (GetDlgItemTextW(window, link_field, data, static_cast<int>(std::size(data)))) {
-            *reinterpret_cast<std::wstring*>(GetWindowLongPtrW(window, DWLP_USER)) = data;
+        const auto read = [&](WORD id) {
+            const auto item = GetDlgItem(window, id);
+            std::wstring value(static_cast<std::size_t>(GetWindowTextLengthW(item)) + 1, L'\0');
+            value.resize(static_cast<std::size_t>(GetWindowTextW(item, value.data(), static_cast<int>(value.size()))));
+            return value;
+        };
+        auto text = read(link_text_field);
+        auto address = read(link_field);
+        if (text.find_first_not_of(L" \t") != text.npos && address.find_first_not_of(L" \t") != address.npos) {
+            *reinterpret_cast<LinkFields*>(GetWindowLongPtrW(window, DWLP_USER)) = {std::move(text), std::move(address)};
             EndDialog(window, IDOK);
         } else {
-            SetFocus(GetDlgItem(window, link_field));
+            SetFocus(GetDlgItem(window, text.find_first_not_of(L" \t") == text.npos ? link_text_field : link_field));
         }
         return TRUE;
     }
     return FALSE;
 }
 
-std::wstring ask_for_link(HWND owner) {
+LinkFields ask_for_link(HWND owner, std::wstring text) {
     std::vector<WORD> contents;
     const auto put = [&contents](DWORD number) {
         contents.push_back(LOWORD(number)); contents.push_back(HIWORD(number));
@@ -67,7 +83,7 @@ std::wstring ask_for_link(HWND owner) {
     };
     put(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT);
     put(0);
-    contents.insert(contents.end(), {4, 0, 0, 268, 67, 0, 0});
+    contents.insert(contents.end(), {6, 0, 0, 268, 77, 0, 0});
     title(L"插入超链接");
     contents.push_back(9);
     title(L"Segoe UI");
@@ -79,13 +95,15 @@ std::wstring ask_for_link(HWND owner) {
         title(text);
         contents.push_back(0);
     };
-    add(SS_LEFT, 10, 9, 248, 10, 0xffff, 0x0082, L"输入网址或 Markdown 文件路径");
-    add(WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 10, 23, 248, 14, link_field, 0x0081, L"");
-    add(WS_TABSTOP | BS_DEFPUSHBUTTON, 151, 46, 50, 14, IDOK, 0x0080, L"插入");
-    add(WS_TABSTOP | BS_PUSHBUTTON, 208, 46, 50, 14, IDCANCEL, 0x0080, L"取消");
-    std::wstring output;
-    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<const DLGTEMPLATE*>(contents.data()),
-                            owner, link_dialog, reinterpret_cast<LPARAM>(&output));
+    add(SS_LEFT, 10, 12, 27, 10, 0xffff, 0x0082, L"文本");
+    add(WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 39, 9, 219, 15, link_text_field, 0x0081, L"");
+    add(SS_LEFT, 10, 34, 27, 10, 0xffff, 0x0082, L"链接");
+    add(WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 39, 31, 219, 15, link_field, 0x0081, L"");
+    add(WS_TABSTOP | BS_DEFPUSHBUTTON, 151, 55, 50, 14, IDOK, 0x0080, L"确认");
+    add(WS_TABSTOP | BS_PUSHBUTTON, 208, 55, 50, 14, IDCANCEL, 0x0080, L"取消");
+    LinkFields output{std::move(text), {}};
+    if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<const DLGTEMPLATE*>(contents.data()),
+                                owner, link_dialog, reinterpret_cast<LPARAM>(&output)) != IDOK) return {};
     return output;
 }
 
@@ -99,10 +117,11 @@ std::string escaped_label(std::string_view text) {
     return result;
 }
 
-std::string markdown_target(std::wstring_view path) {
+std::string markdown_target(std::wstring_view path, bool encode_percent = false) {
     std::string target = "<";
     for (const char ch : to_utf8(path)) {
-        if (ch == '<') target += "%3C";
+        if (ch == '%' && encode_percent) target += "%25";
+        else if (ch == '<') target += "%3C";
         else if (ch == '>') target += "%3E";
         else if (ch == '(') target += "%28";
         else if (ch == ')') target += "%29";
@@ -110,6 +129,35 @@ std::string markdown_target(std::wstring_view path) {
         else if (ch != '\n' && ch != '\r') target += ch;
     }
     return target + '>';
+}
+
+std::string_view link_source(const SourceLine& line, const DelimiterPair& pair) {
+    return std::string_view(line.text).substr(pair.end + 2, pair.close - pair.end - 3);
+}
+
+std::string unescape_link(std::string_view address) {
+    std::string result;
+    result.reserve(address.size());
+    for (std::size_t at = 0; at < address.size(); ++at) {
+        if (address[at] == '\\' && at + 1 < address.size() && ascii_punctuation(address[at + 1])) ++at;
+        result += address[at];
+    }
+    return result;
+}
+
+std::wstring_view trim_field(std::wstring_view field) {
+    const auto start = field.find_first_not_of(L" \t\r\n");
+    if (start == field.npos) return {};
+    return field.substr(start, field.find_last_not_of(L" \t\r\n") - start + 1);
+}
+
+std::string plain_link_label(std::wstring_view label) {
+    std::string escaped;
+    for (const auto ch : to_utf8(label)) {
+        if (std::string_view{"[]\\*_`~<"}.find(ch) != std::string_view::npos) escaped += '\\';
+        escaped += ch == '\r' || ch == '\n' ? ' ' : ch;
+    }
+    return escaped;
 }
 
 void menu_item(HMENU menu, UINT command, const wchar_t* text) { AppendMenuW(menu, MF_STRING, command, text); }
@@ -132,7 +180,10 @@ void EditorWindow::show_command_menu(UINT id, float x, float y) {
     switch (id) {
     case choose_paragraph: paragraph_menu(menu); break;
     case choose_color:
-        menu_item(menu, red_text, L"石榴红"); menu_item(menu, blue_text, L"靛蓝"); menu_item(menu, green_text, L"松绿"); break;
+        for (std::size_t i = 0; i < text_colors.size(); ++i) {
+            menu_item(menu, first_text_color + static_cast<UINT>(i), text_colors[i].label);
+        }
+        break;
     case choose_alignment:
         menu_item(menu, align_left, L"左对齐"); menu_item(menu, align_center, L"居中"); menu_item(menu, align_right, L"右对齐"); break;
     case choose_table:
@@ -183,6 +234,10 @@ void EditorWindow::toggle_task(std::size_t row) {
 }
 
 bool EditorWindow::workspace_command(UINT id) {
+    if (id >= first_text_color && id - first_text_color < text_colors.size()) {
+        perform_edit(style_edit(document_, selection_, text_colors[id - first_text_color].style));
+        return true;
+    }
     if (id >= heading_1 && id <= heading_6) {
         perform_edit(paragraph_edit(document_, selection_, ParagraphKind::text, id - heading_1 + 1));
         return true;
@@ -200,6 +255,7 @@ bool EditorWindow::workspace_command(UINT id) {
         if (!workspace_.empty()) {
             set_workspace(workspace_);
             if (workspace_relative(workspace_, path_)) sync_workspace();
+            refresh_git_status(true);
         }
         break;
     case toggle_sidebar: sidebar_open_ = !sidebar_open_; resize_workspace(); ensure_visible(); refresh(); break;
@@ -211,7 +267,13 @@ bool EditorWindow::workspace_command(UINT id) {
         panel_focus_ = 0;
         refresh();
         break;
-    case choose_paragraph: case choose_color: case choose_alignment: case more_tools:
+    case choose_color:
+#ifdef ZORT_WINUI
+        if (winui_shell_) { winui_shell_->show_text_colors(); break; }
+#endif
+        show_command_menu(id, area().width - 250, toolbar_height);
+        break;
+    case choose_paragraph: case choose_alignment: case more_tools:
     case choose_table: case choose_date: case choose_emoji:
         show_command_menu(id, area().width - (id == choose_paragraph ? 360 : 250), toolbar_height); break;
     case body_text: perform_edit(paragraph_edit(document_, selection_, ParagraphKind::text)); break;
@@ -225,9 +287,6 @@ bool EditorWindow::workspace_command(UINT id) {
     case strike_text: perform_edit(style_edit(document_, selection_, strike)); break;
     case inline_code: perform_edit(style_edit(document_, selection_, monospace)); break;
     case highlight_text: perform_edit(style_edit(document_, selection_, highlight)); break;
-    case red_text: perform_edit(style_edit(document_, selection_, text_red)); break;
-    case blue_text: perform_edit(style_edit(document_, selection_, text_blue)); break;
-    case green_text: perform_edit(style_edit(document_, selection_, text_green)); break;
     case align_left: perform_edit(alignment_edit(document_, selection_, TextAlignment::left)); break;
     case align_center: perform_edit(alignment_edit(document_, selection_, TextAlignment::center)); break;
     case align_right: perform_edit(alignment_edit(document_, selection_, TextAlignment::right)); break;
@@ -251,15 +310,26 @@ bool EditorWindow::workspace_command(UINT id) {
         auto link = path_.empty() ? target : target.lexically_relative(path_.parent_path());
         if (link.empty()) link = target;
         const auto name = escaped_label(to_utf8(target.stem().wstring()));
-        insert("![" + (name.empty() ? std::string("图片") : name) + "](" + markdown_target(link.generic_wstring()) + ')');
+        insert("![" + (name.empty() ? std::string("图片") : name) + "](" + markdown_target(link.generic_wstring(), true) + ')');
         break;
     }
-    case insert_link:
+    case insert_link: {
 #ifdef ZORT_WINUI
-        if (winui_shell_) { winui_shell_->show_link(); break; }
+        if (winui_shell_) {
+            close_language_field(true);
+            if (show_link_form({}, true)) break;
+        }
 #endif
-        insert_hyperlink(ask_for_link(window_));
+        const auto fields = ask_for_link(window_, to_utf16(document_.text(selection_.begin(), selection_.end())));
+        const auto address = trim_field(fields.address);
+        if (address.empty()) break;
+        const auto begin = selection_.begin();
+        const auto label = plain_link_label(trim_field(fields.text));
+        const Position start{begin.row, begin.byte + 1};
+        replace(begin, selection_.end(), '[' + label + "](" + markdown_target(address) + ')',
+                Selection{start, {start.row, start.byte + label.size()}});
         break;
+    }
     case insert_note_link: {
         const auto note = choose_file(window_, false, workspace_.wstring());
         if (note.empty()) break;
@@ -276,9 +346,6 @@ bool EditorWindow::workspace_command(UINT id) {
             search_[size] = L'\0';
             find_next();
         }
-        break;
-    case winui_insert_link:
-        if (winui_shell_) insert_hyperlink(winui_shell_->link_target());
         break;
 #endif
     case insert_callout: {
@@ -349,14 +416,119 @@ bool EditorWindow::workspace_command(UINT id) {
     return true;
 }
 
-void EditorWindow::insert_hyperlink(std::wstring_view target, const std::string& fallback) {
+void EditorWindow::insert_hyperlink(std::wstring_view target, std::string_view fallback) {
     if (target.empty()) return;
     const auto begin = selection_.begin();
-    const auto label = selection_.empty() ? fallback : escaped_label(document_.text(begin, selection_.end()));
+    const auto label = selection_.empty() ? std::string(fallback) : escaped_label(document_.text(begin, selection_.end()));
     if (label.empty()) return;
     const Position start{begin.row, begin.byte + 1};
     replace(begin, selection_.end(), '[' + label + "](" + markdown_target(target) + ')',
             Selection{start, {start.row, start.byte + label.size()}});
+}
+
+#ifdef ZORT_WINUI
+bool EditorWindow::show_link_form(std::optional<LinkHit> link, bool focus) {
+    const auto bounds = area();
+    auto range = selection_;
+    std::wstring text, address;
+    D2D1_POINT_2F anchor{bounds.left, body_top() + 8};
+    if (!link) {
+        close_link_form(true);
+        const auto caret = visual_position(range.caret);
+        const auto& row = layout(caret.row);
+        if (caret.row >= top_ && caret.row <= row_at(bounds.bottom - 1, bounds).first) {
+            const auto y = visible_row_y(caret.row);
+            const auto pos = text_caret(row.text.Get(), row.projection.display_offset(caret.byte), row.projection.text.size());
+            anchor = {row_x(row, bounds) + pos.x, y + row.height};
+        }
+        const auto begin = range.begin(), end = range.end();
+        if (begin.row == caret.row && end.row == caret.row) {
+            const auto& pairs = row.projection.pairs;
+            const auto existing = std::ranges::find_if(pairs, [&](const DelimiterPair& pair) {
+                return pair.style == hyperlink && begin.byte >= pair.begin && end.byte <= pair.end;
+            });
+            if (existing != pairs.end()) link = LinkHit{caret.row, *existing, anchor};
+        }
+    }
+    if (link) {
+        const auto& [index, pair, at] = *link;
+        const auto& view = layout(index).projection;
+        const auto first = view.display_offset(pair.begin);
+        text = view.text.substr(first, view.display_offset(pair.end) - first);
+        address = to_utf16(unescape_link(scan_link_destination(link_source(document_.line(index), pair)).address));
+        range = {{index, pair.open}, {index, pair.close}};
+        anchor = at;
+    } else if (!range.empty()) {
+        const auto begin = range.begin(), end = range.end();
+        for (auto index = begin.row; index <= end.row; ++index) {
+            const auto view = project(document_.line(index), source_);
+            const auto left = index == begin.row ? view.display_offset(begin.byte) : 0;
+            const auto right = index == end.row ? view.display_offset(end.byte) : view.text.size();
+            if (!text.empty()) text += L' ';
+            text.append(view.text, left, right - left);
+        }
+    }
+    const auto px = [this](float value) { return static_cast<LONG>(value * scale_ + 0.5f); };
+    const RECT editor{px(bounds.sidebar + 8), px(body_top() + 2), px(bounds.width - 8), px(bounds.bottom - 4)};
+    if (!winui_shell_->show_link({px(anchor.x), px(anchor.y)}, editor, text, address, focus)) return false;
+    link_form_ = LinkForm{range, link, document_.state(), {}, !focus};
+    return true;
+}
+
+void EditorWindow::accept_link_form() {
+    if (!link_form_) return;
+    const auto form = *link_form_;
+    const auto text = winui_shell_->link_text(), address = winui_shell_->link_target();
+    close_link_form(true);
+    const auto label = trim_field(text), target = trim_field(address);
+    if (form.revision != document_.state() || label.empty() || target.empty()) return;
+
+    auto raw_label = plain_link_label(label);
+    auto raw_target = markdown_target(target);
+    const auto begin = form.range.begin(), end = form.range.end();
+    if (form.link) {
+        const auto index = form.link->row;
+        const auto& pair = form.link->pair;
+        const auto& line = document_.line(index);
+        const auto& view = layout(index).projection;
+        const auto left = view.display_offset(pair.begin);
+        const auto displayed = std::wstring_view(view.text).substr(left, view.display_offset(pair.end) - left);
+        if (text == displayed) raw_label = line.text.substr(pair.begin, pair.end - pair.begin);
+        const auto original = link_source(line, pair);
+        const auto destination = scan_link_destination(original);
+        if (address == to_utf16(unescape_link(destination.address))) raw_target = original;
+        else raw_target += destination.suffix;
+    }
+    const auto replacement = '[' + raw_label + "](" + raw_target + ')';
+    if (form.link && replacement == document_.text(begin, end)) return;
+    const Position start{begin.row, begin.byte + 1};
+    const Position finish{start.row, start.byte + raw_label.size()};
+    replace(begin, end, replacement, Selection{form.link ? finish : start, finish});
+}
+#endif
+
+void EditorWindow::open_hyperlink(const LinkHit& link) {
+    const auto destination = scan_link_destination(link_source(document_.line(link.row), link.pair));
+    if (destination.address.empty()) return;
+    auto address = to_utf16(unescape_link(destination.address));
+    const auto starts = [&](std::wstring_view prefix) {
+        return address.size() > prefix.size() &&
+            CompareStringOrdinal(address.data(), static_cast<int>(prefix.size()), prefix.data(),
+                                 static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+    };
+    if (starts(L"www.")) address.insert(0, L"https://");
+    if (starts(L"https://") || starts(L"http://")) {
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", address.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+            MessageBoxW(window_, L"无法在默认浏览器中打开此链接。", L"Zort", MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+    const auto base = path_.empty() ? workspace_ : path_.parent_path();
+    const auto note = local_image_path(link_source(document_.line(link.row), link.pair), base);
+    const auto extension = note.extension().native();
+    if (workspace_name_equal(extension, L".md") || workspace_name_equal(extension, L".markdown")) {
+        if (maybe_save()) load(note);
+    }
 }
 
 void EditorWindow::find_next() {

@@ -7,6 +7,8 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <cstdint>
+
 namespace zort {
 
 class Canvas {
@@ -16,6 +18,7 @@ public:
     bool present();
     IDWriteFactory* text_factory() const { return text_.Get(); }
     ID2D1DeviceContext* context() const { return context_.Get(); }
+    std::uint64_t device_generation() const { return device_generation_; }
     ID2D1SolidColorBrush* brush(D2D1_COLOR_F color) const;
 
 private:
@@ -32,6 +35,7 @@ private:
     UINT width_{};
     UINT height_{};
     float dpi_{};
+    std::uint64_t device_generation_{};
 };
 
 }  // namespace zort
