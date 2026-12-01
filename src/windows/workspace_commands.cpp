@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <map>
 
 namespace zort {
 namespace {
@@ -60,28 +61,34 @@ INT_PTR CALLBACK rename_item_dialog(HWND window, UINT message, WPARAM wparam, LP
     return TRUE;
 }
 
-HRESULT recycle_workspace_item(HWND owner, const std::filesystem::path& target) {
-    ComPtr<IShellItem> item;
-    auto result = SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(&item));
-    if (FAILED(result)) return result;
+bool item_is_missing(const std::filesystem::path& path) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const auto error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
 
+HRESULT recycle_workspace_items(HWND owner, std::span<const std::filesystem::path> paths) {
     ComPtr<IFileOperation> operation;
-    result = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation));
+    auto result = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation));
     if (FAILED(result)) return result;
     result = operation->SetOwnerWindow(owner);
     if (SUCCEEDED(result)) result = operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD |
-        FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOFX_EARLYFAILURE);
-    if (SUCCEEDED(result)) result = operation->DeleteItem(item.Get(), nullptr);
-    if (SUCCEEDED(result)) result = operation->PerformOperations();
+        FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NO_CONNECTED_ELEMENTS | FOF_NOERRORUI | FOFX_EARLYFAILURE);
+    if (FAILED(result)) return result;
+    for (const auto& path : paths) {
+        ComPtr<IShellItem> item;
+        result = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+        if (SUCCEEDED(result)) result = operation->DeleteItem(item.Get(), nullptr);
+        if (FAILED(result)) return result;
+    }
+    result = operation->PerformOperations();
     if (FAILED(result)) return result;
 
     BOOL aborted{};
     result = operation->GetAnyOperationsAborted(&aborted);
     if (FAILED(result)) return result;
     if (aborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) return E_FAIL;
-    const auto error = GetLastError();
-    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(error);
+    return std::ranges::all_of(paths, item_is_missing) ? S_OK : E_FAIL;
 }
 
 HRESULT reveal_in_explorer(HWND owner, std::filesystem::path target) {
@@ -303,6 +310,179 @@ void paragraph_menu(HMENU menu) {
 
 }  // namespace
 
+void EditorWindow::insert_images(const ClipboardImages& images) {
+    if (path_.empty() && workspace_.empty() && !save(false)) return;
+    const auto base = path_.empty() ? workspace_ : path_.parent_path();
+    const auto root = workspace_.empty() || !workspace_name_equal(workspace_.root_name().native(), base.root_name().native())
+        ? base : workspace_;
+    std::string markdown;
+    ImageImportResult failure;
+    const auto append = [&](ImageImportResult imported, std::wstring_view label) {
+        if (imported.file.empty()) {
+            if (!failure.operation) failure = std::move(imported);
+            return;
+        }
+        const auto relative = imported.file.lexically_relative(base);
+        if (relative.empty() || relative.has_root_path()) {
+            DeleteFileW(imported.file.c_str());
+            if (!failure.operation) failure = {{}, L"生成图片相对路径", HRESULT_FROM_WIN32(ERROR_NOT_SAME_DEVICE)};
+            return;
+        }
+        if (!markdown.empty()) markdown.append(document_.newline());
+        markdown += "![" + escaped_label(to_utf8(label.empty() ? L"图片" : label)) + "](" +
+                    markdown_target(relative.generic_wstring(), true) + ')';
+    };
+    for (const auto& file : images.files) append(copy_image_asset(root, file), file.stem().native());
+    if (images.files.empty()) append(save_clipboard_image(root, images), L"图片");
+    if (!markdown.empty()) {
+        insert(markdown);
+        refresh_git_status(true);
+    }
+    if (failure.operation) {
+        wchar_t code[11]{};
+        swprintf_s(code, L"0x%08lX", static_cast<unsigned long>(failure.error));
+        auto message = std::wstring(markdown.empty() ? L"图片导入失败。" : L"部分图片导入失败。") +
+                       L"\n\n" + failure.operation + L"失败（" + code + L"）。\n" +
+                       (root / image_assets_folder).native();
+        if (failure.error == E_ACCESSDENIED) {
+            message += L"\n\nWindows 拒绝访问。若 Zort 从受限环境启动，请从文件资源管理器重新启动 Zort。";
+        }
+        MessageBoxW(window_, message.c_str(), L"Zort", MB_OK | MB_ICONWARNING);
+    }
+}
+
+void EditorWindow::cleanup_workspace_images() {
+    constexpr auto title = L"清理无效图片";
+    if (workspace_.empty()) {
+        MessageBoxW(window_, L"请先打开一个工作区文件夹。", title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (closing_git_ || !startup_pull_.empty()) {
+        MessageBoxW(window_, L"请等待 Git 同步完成后再清理图片。", title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const auto workspace = workspace_;
+    const auto repository = git_repository(workspace);
+    const auto& notes_root = repository.empty() ? workspace : repository;
+    const auto scan = [&] { return scan_unused_images(workspace, notes_root, document_.bytes()); };
+    const auto report_scan_error = [&](const auto& path) {
+        const auto message = L"无法完成图片引用检查。请确认此路径可以读取。\n\n" + path.native();
+        MessageBoxW(window_, message.c_str(), title, MB_OK | MB_ICONWARNING);
+    };
+
+    const auto initial = scan();
+    if (!initial.unreadable.empty()) {
+        report_scan_error(initial.unreadable);
+        return;
+    }
+    if (initial.unused.empty()) {
+        MessageBoxW(window_, L"没有找到未被引用的副本图片。", title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    auto prompt = L"将 " + std::to_wstring(initial.unused.size()) + L" 张未被引用的图片移入回收站？\n\n" +
+                  (workspace / image_assets_folder).native();
+    prompt += repository.empty() ? L"\n\n当前工作区的清理会留在本地。"
+                                 : L"\n\nGit 已跟踪的图片删除后会提交并推送到当前分支的上游。";
+    if (MessageBoxW(window_, prompt.c_str(), title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+    if (!workspace_name_equal(workspace.native(), workspace_.native())) return;
+
+    const auto latest = scan();
+    if (!latest.unreadable.empty()) {
+        report_scan_error(latest.unreadable);
+        return;
+    }
+    std::map<std::filesystem::path, FileStamp> confirmed;
+    for (const auto& image : initial.unused) confirmed.emplace(image.path, image.stamp);
+    std::vector<std::filesystem::path> paths;
+    for (const auto& image : latest.unused) {
+        const auto match = confirmed.find(image.path);
+        if (match != confirmed.end() && match->second == image.stamp) paths.push_back(image.path);
+    }
+    if (paths.empty()) {
+        MessageBoxW(window_, L"工作区发生了变化，没有需要清理的已确认图片。", title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const auto recycled = recycle_workspace_items(window_, paths);
+    if (const auto relative_assets = workspace_relative(repository, workspace / image_assets_folder)) {
+        std::vector<std::filesystem::path> deleted;
+        for (const auto& path : paths) {
+            if (!item_is_missing(path)) continue;
+            if (auto relative = workspace_relative(repository, path)) deleted.push_back(std::move(*relative));
+        }
+        git_.cleaned(window_, repository, *relative_assets, std::move(deleted));
+        update_title();
+    }
+    if (FAILED(recycled) && recycled != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        MessageBoxW(window_, L"部分图片无法移入回收站。请检查文件权限或占用情况。",
+                    title, MB_OK | MB_ICONWARNING);
+    }
+}
+
+bool EditorWindow::prepare_image_links(const std::filesystem::path& destination, std::string& bytes,
+                                       std::vector<std::filesystem::path>& copies, Selection& selection) const {
+    const auto old_base = path_.empty() ? workspace_ : path_.parent_path();
+    const auto new_base = destination.parent_path();
+    if (old_base.empty() || workspace_name_equal(old_base.native(), new_base.native()) ||
+        bytes.find(".assets") == bytes.npos) return true;
+
+    const auto root = workspace_relative(workspace_, destination) ? workspace_ : new_base;
+    const auto directory = root / image_assets_folder;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> transferred;
+    std::string updated;
+    auto offset = bytes.starts_with("\xef\xbb\xbf") ? std::size_t{3} : std::size_t{0};
+    std::size_t copied_until = 0;
+    for (std::size_t row = 0; row < document_.size(); ++row) {
+        const auto& line = document_.line(row);
+        if (line.text.find("![") != line.text.npos) {
+            for (const auto& image : project(line, false).images) {
+                const auto target = std::string_view(line.text).substr(image.target_begin, image.target_end - image.target_begin);
+                auto asset = local_image_path(target, old_base);
+                if (!workspace_name_equal(asset.parent_path().filename().native(), image_assets_folder) ||
+                    !asset.filename().native().starts_with(L"image-")) continue;
+                if (!workspace_name_equal(asset.parent_path().native(), directory.native())) {
+                    const auto known = std::ranges::find_if(transferred, [&](const auto& pair) {
+                        return workspace_name_equal(pair.first.native(), asset.native());
+                    });
+                    if (known != transferred.end()) {
+                        asset = known->second;
+                    } else {
+                        auto copy = copy_image_asset(root, asset).file;
+                        if (copy.empty()) return false;
+                        copies.push_back(copy);
+                        transferred.emplace_back(std::move(asset), copy);
+                        asset = std::move(copy);
+                    }
+                }
+                const auto relative = asset.lexically_relative(new_base);
+                if (relative.empty() || relative.has_root_path()) return false;
+                const auto suffix = scan_link_destination(target).suffix;
+                const auto replacement = markdown_target(relative.generic_wstring(), true) + std::string(suffix);
+                if (replacement == target) continue;
+                const auto start = offset + image.target_begin;
+                updated.append(bytes, copied_until, start - copied_until);
+                updated += replacement;
+                copied_until = offset + image.target_end;
+
+                const auto adjust = [&](Position before, Position& after) {
+                    if (before.row != row || before.byte < image.target_begin) return;
+                    const auto removed = std::min(before.byte, image.target_end) - image.target_begin;
+                    after.byte -= removed;
+                    if (before.byte >= image.target_end) after.byte += replacement.size();
+                };
+                adjust(selection_.anchor, selection.anchor);
+                adjust(selection_.caret, selection.caret);
+            }
+        }
+        offset += line.text.size() + (line.ending == Ending::crlf ? 2 : line.ending != Ending::none ? 1 : 0);
+    }
+    if (copied_until) {
+        updated.append(bytes, copied_until);
+        bytes = std::move(updated);
+    }
+    return true;
+}
+
 void EditorWindow::show_command_menu(UINT id, float x, float y) {
     close_panel();
     const auto menu = CreatePopupMenu();
@@ -433,7 +613,7 @@ void EditorWindow::workspace_item_command(UINT id, std::filesystem::path target)
         }
         if (MessageBoxW(window_, prompt.c_str(), L"删除", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
 
-        const auto recycled = recycle_workspace_item(window_, target);
+        const auto recycled = recycle_workspace_items(window_, {&target, 1});
         if (recycled == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
         if (FAILED(recycled)) {
             MessageBoxW(window_, L"无法将此项目移入回收站。请检查权限，或该项目是否被其他程序占用。",
@@ -481,6 +661,7 @@ bool EditorWindow::workspace_command(UINT id) {
             refresh_git_status(true);
         }
         break;
+    case cleanup_images: cleanup_workspace_images(); break;
     case toggle_sidebar: sidebar_open_ = !sidebar_open_; resize_workspace(); ensure_visible(); refresh(); break;
     case insert_panel:
 #ifdef ZORT_WINUI
@@ -529,11 +710,7 @@ bool EditorWindow::workspace_command(UINT id) {
         break;
     case insert_image: {
         const auto target = pick_path(window_, false, workspace_);
-        if (target.empty()) break;
-        auto link = path_.empty() ? target : target.lexically_relative(path_.parent_path());
-        if (link.empty()) link = target;
-        const auto name = escaped_label(to_utf8(target.stem().wstring()));
-        insert("![" + (name.empty() ? std::string("图片") : name) + "](" + markdown_target(link.generic_wstring(), true) + ')');
+        if (!target.empty()) insert_images(ClipboardImages{{target}, {}, {}});
         break;
     }
     case insert_link: {

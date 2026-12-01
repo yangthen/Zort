@@ -18,7 +18,7 @@ enum Command : UINT {
     insert_image, choose_table, table_two, table_three, table_four, insert_code, insert_quote,
     choose_date, date_only, date_time, choose_emoji, emoji_smile, emoji_check, emoji_idea, emoji_star,
     insert_link, insert_rule, insert_note_link, insert_callout,
-    rename_workspace_item, delete_workspace_item, reveal_workspace_item,
+    rename_workspace_item, delete_workspace_item, reveal_workspace_item, cleanup_images,
     first_text_color = 200
 };
 

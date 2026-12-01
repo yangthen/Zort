@@ -131,6 +131,7 @@ void create_menu(HWND window) {
     AppendMenuW(file, MF_STRING, open_file, L"打开(&O)…\tCtrl+O");
     AppendMenuW(file, MF_STRING, open_folder, L"打开文件夹…\tCtrl+Shift+O");
     AppendMenuW(file, MF_STRING, refresh_folder, L"刷新工作区");
+    AppendMenuW(file, MF_STRING, cleanup_images, L"清理无效图片");
     AppendMenuW(file, MF_STRING, save_file, L"保存(&S)\tCtrl+S");
     AppendMenuW(file, MF_STRING, save_as, L"另存为(&A)…\tCtrl+Shift+S");
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
@@ -1540,8 +1541,9 @@ void EditorWindow::clipboard_copy(bool cut) {
 
 void EditorWindow::clipboard_paste() {
     if (!OpenClipboard(window_)) return;
+    const auto images = read_clipboard_images();
     std::string text;
-    if (auto block = GetClipboardData(CF_UNICODETEXT)) {
+    if (auto block = images.empty() ? GetClipboardData(CF_UNICODETEXT) : nullptr) {
         if (auto* data = static_cast<const wchar_t*>(GlobalLock(block))) {
             const auto count = GlobalSize(block) / sizeof(wchar_t);
             const auto* end = std::find(data, data + count, L'\0');
@@ -1550,7 +1552,8 @@ void EditorWindow::clipboard_paste() {
         }
     }
     CloseClipboard();
-    if (!text.empty()) insert(text);
+    if (!images.empty()) insert_images(images);
+    else if (!text.empty()) insert(text);
 }
 
 void EditorWindow::open_initial_document(const WindowSession& session, const std::filesystem::path& requested_file) {
@@ -1601,6 +1604,7 @@ void EditorWindow::process_git_results() {
                 switch (result.operation) {
                 case GitWorkspace::Operation::pull: notice = L"Git 拉取失败。"; break;
                 case GitWorkspace::Operation::commit: notice = L"Git 提交或状态检查失败。"; break;
+                case GitWorkspace::Operation::cleanup: notice = L"清理无效图片的 Git 提交失败。"; break;
                 case GitWorkspace::Operation::push: notice = L"Git 推送失败，本地提交已保留。"; break;
                 case GitWorkspace::Operation::status: notice = L"Git 状态检查失败。"; break;
                 }
@@ -1685,7 +1689,25 @@ bool EditorWindow::save(bool as) {
         return false;
     }
     const auto expected = !as && !path_.empty() ? file_stamp_ : zort::file_stamp(path);
-    const auto result = write_file(path, document_.bytes(), expected);
+    const auto original = document_.bytes();
+    std::vector<std::filesystem::path> copies;
+    auto adjusted_selection = selection_;
+    std::string relocated;
+    std::string_view bytes = original;
+    if (!path_error && (path_.empty() || path_ != absolute) && original.find(".assets") != original.npos) {
+        relocated = original;
+        if (!prepare_image_links(absolute, relocated, copies, adjusted_selection)) {
+            for (const auto& copy : copies) DeleteFileW(copy.c_str());
+            MessageBoxW(window_, L"无法为新位置保存图片。当前编辑仍保留，请检查图片和目标目录权限。",
+                        L"Zort", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        bytes = relocated;
+    }
+    const auto result = write_file(path, bytes, expected);
+    if (result != SaveResult::saved) {
+        for (const auto& copy : copies) DeleteFileW(copy.c_str());
+    }
     if (result == SaveResult::changed) {
         const auto choice = MessageBoxW(window_, L"磁盘上的文件已更改。是否将当前编辑另存为其他文件？",
                                         L"Zort", MB_YESNO | MB_ICONWARNING);
@@ -1696,7 +1718,14 @@ bool EditorWindow::save(bool as) {
         return false;
     }
     const bool changed_path = path_ != path;
-    path_ = path;
+    path_ = path_error ? path : absolute;
+    if (bytes != original) {
+        if (bytes.starts_with("\xef\xbb\xbf")) bytes.remove_prefix(3);
+        if (const auto updated = document_.replace(selection_, {0, 0}, document_.end(), bytes, adjusted_selection)) {
+            selection_ = *updated;
+            vertical_x_.reset();
+        }
+    }
     file_stamp_ = zort::file_stamp(path);
     saved_state_ = document_.state();
     update_title();
@@ -1709,7 +1738,8 @@ bool EditorWindow::save(bool as) {
     if (!path_error && workspace_relative(workspace_, absolute)) {
         const auto repository = git_repository(workspace_);
         if (const auto relative = workspace_relative(repository, absolute)) {
-            git_.saved(window_, repository, *relative);
+            const auto assets = workspace_relative(repository, workspace_ / image_assets_folder);
+            git_.saved(window_, repository, *relative, assets.value_or(std::filesystem::path{}));
             update_title();
         }
     }

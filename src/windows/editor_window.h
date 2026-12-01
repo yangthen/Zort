@@ -195,6 +195,10 @@ private:
     void undo(bool redo);
     void clipboard_copy(bool cut);
     void clipboard_paste();
+    void insert_images(const ClipboardImages& images);
+    void cleanup_workspace_images();
+    bool prepare_image_links(const std::filesystem::path& destination, std::string& bytes,
+                             std::vector<std::filesystem::path>& copies, Selection& selection) const;
     bool load(const std::filesystem::path& path, FileOpen mode = FileOpen::explicit_request);
     bool maybe_save();
     bool save(bool as);

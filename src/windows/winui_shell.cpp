@@ -598,6 +598,7 @@ struct WinUiShell::State {
         append(open_file, L"打开…", L"Ctrl+O");
         append(open_folder, L"打开文件夹…", L"Ctrl+Shift+O");
         append(refresh_folder, L"刷新工作区", L"");
+        append(cleanup_images, L"清理无效图片", L"");
         file.Items().Append(MenuFlyoutSeparator{});
         append(save_file, L"保存", L"Ctrl+S");
         append(save_as, L"另存为…", L"Ctrl+Shift+S");

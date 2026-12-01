@@ -18,7 +18,7 @@ std::filesystem::path git_repository(const std::filesystem::path& workspace);
 
 class GitWorkspace {
 public:
-    enum class Operation { pull, commit, push, status };
+    enum class Operation { pull, commit, cleanup, push, status };
     struct Result {
         std::filesystem::path repository;
         Operation operation;
@@ -29,7 +29,10 @@ public:
 
     ~GitWorkspace();
     void pull(HWND owner, const std::filesystem::path& repository);
-    void saved(HWND owner, const std::filesystem::path& repository, const std::filesystem::path& relative_file);
+    void saved(HWND owner, const std::filesystem::path& repository, const std::filesystem::path& relative_file,
+               const std::filesystem::path& relative_assets);
+    void cleaned(HWND owner, const std::filesystem::path& repository, const std::filesystem::path& relative_assets,
+                 std::vector<std::filesystem::path> removed);
     void status(HWND owner, const std::filesystem::path& repository);
     bool syncing(const std::filesystem::path& repository);
     std::vector<Result> take_results();
@@ -40,8 +43,10 @@ private:
     struct Job {
         std::filesystem::path repository;
         std::filesystem::path file;
+        std::filesystem::path assets;
         Operation operation;
         Clock::time_point ready;
+        std::vector<std::filesystem::path> removed;
     };
 
     void enqueue(HWND owner, Job job);

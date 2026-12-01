@@ -3,11 +3,15 @@
 #include "document/document.h"
 #include "windows/files.h"
 
+#include <objbase.h>
+
 #include <algorithm>
 #include <array>
 #include <cwchar>
 #include <initializer_list>
 #include <memory>
+#include <set>
+#include <span>
 #include <utility>
 
 namespace zort {
@@ -108,13 +112,15 @@ std::vector<wchar_t> git_environment(const Path& repository) {
     return result;
 }
 
-void drain_pipe(HANDLE pipe, std::string& output) {
+constexpr std::size_t git_output_limit = 16 * 1024;
+
+void drain_pipe(HANDLE pipe, std::string& output, std::size_t limit = git_output_limit) {
     std::array<char, 4096> buffer{};
     for (int i = 0; i < 16; ++i) {
         DWORD available{}, count{};
         if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || !available ||
             !ReadFile(pipe, buffer.data(), std::min<DWORD>(available, static_cast<DWORD>(buffer.size())), &count, nullptr)) break;
-        output.append(buffer.data(), std::min<std::size_t>(count, 16384 - output.size()));
+        output.append(buffer.data(), std::min<std::size_t>(count, limit - output.size()));
     }
 }
 
@@ -130,8 +136,34 @@ struct ProcessPipe {
     }
 };
 
+Handle git_input(SECURITY_ATTRIBUTES& attributes, const Path& repository, std::string_view data) {
+    if (data.empty()) {
+        const auto input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       &attributes, OPEN_EXISTING, 0, nullptr);
+        return Handle(input == INVALID_HANDLE_VALUE ? nullptr : input);
+    }
+
+    wchar_t name[39]{};
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name)))) return {};
+    const auto path = repository / L".git" / (L"zort-git-" + std::wstring(name) + L".tmp");
+    const auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  &attributes, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    Handle input(file);
+    while (!data.empty()) {
+        DWORD written{};
+        const auto size = static_cast<DWORD>(std::min<std::size_t>(data.size(), 1024 * 1024));
+        if (!WriteFile(file, data.data(), size, &written, nullptr) || !written) return {};
+        data.remove_prefix(written);
+    }
+    if (!SetFilePointerEx(file, {}, nullptr, FILE_BEGIN)) return {};
+    return input;
+}
+
 GitOutput run_git(const Path& git, const Path& repository, std::initializer_list<std::wstring_view> arguments,
-                  std::chrono::seconds timeout = 30s) {
+                  std::chrono::seconds timeout = 30s, std::span<const std::wstring_view> paths = {},
+                  std::string_view standard_input = {}) {
     GitOutput result;
     if (git.empty()) {
         result.launch_error = L"找不到 git.exe。请检查 Git 是否已安装并加入 PATH。";
@@ -142,6 +174,7 @@ GitOutput run_git(const Path& git, const Path& repository, std::initializer_list
     for (const auto arg : {std::wstring_view(git.native()), std::wstring_view(L"--literal-pathspecs"),
                            std::wstring_view(L"--no-optional-locks")}) append_argument(command, arg);
     for (const auto arg : arguments) append_argument(command, arg);
+    for (const auto path : paths) append_argument(command, path);
 
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     ProcessPipe output, diagnostics;
@@ -149,17 +182,15 @@ GitOutput run_git(const Path& git, const Path& repository, std::initializer_list
         result.launch_error = L"无法创建 Git 输出管道。";
         return result;
     }
-    const auto input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   &attributes, OPEN_EXISTING, 0, nullptr);
-    if (input == INVALID_HANDLE_VALUE) {
+    const auto input = git_input(attributes, repository, standard_input);
+    if (!input) {
         result.launch_error = L"无法打开 Git 的标准输入。";
         return result;
     }
-    const Handle closed_input(input);
     STARTUPINFOW start{};
     start.cb = sizeof(start);
     start.dwFlags = STARTF_USESTDHANDLES;
-    start.hStdInput = input;
+    start.hStdInput = input.get();
     start.hStdOutput = output.write.get();
     start.hStdError = diagnostics.write.get();
     auto environment = git_environment(repository);
@@ -183,8 +214,10 @@ GitOutput run_git(const Path& git, const Path& repository, std::initializer_list
         AssignProcessToJobObject(job.get(), child.get());
     ResumeThread(thread.get());
 
+    const auto limit = std::ranges::find(arguments, std::wstring_view{L"-z"}) != arguments.end()
+        ? result.text.max_size() : git_output_limit;
     const auto collect = [&] {
-        drain_pipe(output.read.get(), result.text);
+        drain_pipe(output.read.get(), result.text, limit);
         drain_pipe(diagnostics.read.get(), result.diagnostics);
     };
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -215,15 +248,13 @@ std::wstring commit_message(const std::wstring& file) {
     return message;
 }
 
-bool commit_file(const Path& git, const Path& repository, const Path& file, GitWorkspace::Result& result) {
-    const auto name = file.generic_wstring();
-    const auto status = run_git(git, repository, {L"status", L"--porcelain=v1", L"--untracked-files=all", L"--no-renames", L"--", name});
-    if (!status.ok()) {
-        result.error = status.error();
-        return false;
-    }
-    if (status.text.empty()) return false;
+bool is_asset_path(std::wstring_view path, std::wstring_view folder) {
+    return !folder.empty() && path.size() > folder.size() && path[folder.size()] == L'/' &&
+           workspace_name_equal(path.substr(0, folder.size()), folder);
+}
 
+template<class Included>
+bool check_other_staged(const Path& git, const Path& repository, GitWorkspace::Result& result, Included included) {
     const auto staged = run_git(git, repository, {L"diff", L"--cached", L"--name-only", L"--no-renames", L"-z"});
     if (!staged.ok()) {
         result.error = staged.error();
@@ -232,29 +263,114 @@ bool commit_file(const Path& git, const Path& repository, const Path& file, GitW
     const std::string_view paths = staged.text;
     for (std::size_t start = 0; start < paths.size();) {
         const auto end = paths.find('\0', start);
-        if (!workspace_name_equal(to_utf16(paths.substr(start, end - start)), name)) {
+        if (!included(to_utf16(paths.substr(start, end - start)))) {
             result.other_staged = true;
             break;
         }
         if (end == paths.npos) break;
         start = end + 1;
     }
+    return true;
+}
 
-    if (status.text.starts_with("?? ")) {
-        // Register the path so commit --only can include it without using the other staged files.
-        const auto added = run_git(git, repository, {L"add", L"--intent-to-add", L"--", name});
+bool commit_file(const Path& git, const Path& repository, const Path& file, const Path& assets,
+                 GitWorkspace::Result& result) {
+    const auto name = file.generic_wstring();
+    const auto asset_name = assets.generic_wstring();
+    const std::wstring_view scope[]{name, asset_name};
+    const auto paths = std::span{scope}.first(assets.empty() ? 1 : 2);
+    const auto status = run_git(git, repository,
+        {L"status", L"--porcelain=v1", L"-z", L"--untracked-files=all", L"--no-renames", L"--"}, 30s, paths);
+    if (!status.ok()) {
+        result.error = status.error();
+        return false;
+    }
+    if (status.text.empty()) return false;
+
+    bool changed[2]{};
+    bool untracked[2]{};
+    const std::string_view changes = status.text;
+    for (std::size_t start = 0; start < changes.size();) {
+        const auto end = changes.find('\0', start);
+        const auto entry = changes.substr(start, end - start);
+        if (entry.size() > 3) {
+            const auto index = is_asset_path(to_utf16(entry.substr(3)), asset_name) ? 1 : 0;
+            changed[index] = true;
+            untracked[index] = untracked[index] || entry.starts_with("?? ");
+        }
+        if (end == changes.npos) break;
+        start = end + 1;
+    }
+    std::vector<std::wstring_view> commit_paths, new_paths;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (changed[i]) commit_paths.push_back(paths[i]);
+        if (untracked[i]) new_paths.push_back(paths[i]);
+    }
+    if (commit_paths.empty()) return false;
+
+    if (!check_other_staged(git, repository, result, [&](std::wstring_view path) {
+            return (changed[0] && workspace_name_equal(path, name)) || (changed[1] && is_asset_path(path, asset_name));
+        })) return false;
+
+    if (!new_paths.empty()) {
+        // Register new paths so commit --only can include them without using other staged files.
+        const auto added = run_git(git, repository, {L"add", L"--intent-to-add", L"--"}, 30s, new_paths);
         if (!added.ok()) {
             result.error = added.error();
             return false;
         }
     }
-    const auto committed = run_git(git, repository, {L"commit", L"--only", L"-m", commit_message(name), L"--", name});
+    const auto committed = run_git(git, repository,
+        {L"commit", L"--only", L"-m", commit_message(name), L"--"}, 30s, commit_paths);
     if (committed.ok()) return true;
     // A staged file may already match HEAD on disk, or another tool may have just committed it.
-    const auto differs = run_git(git, repository, {L"diff", L"--quiet", L"HEAD", L"--", name});
+    const auto differs = run_git(git, repository, {L"diff", L"--quiet", L"HEAD", L"--"}, 30s, commit_paths);
     if (!differs.ok()) result.error = committed.error();
     else result.other_staged = false;
     return false;
+}
+
+bool commit_asset_cleanup(const Path& git, const Path& repository, const Path& assets,
+                          const std::vector<Path>& removed, GitWorkspace::Result& result) {
+    const auto folder = assets.generic_wstring();
+    const auto status = run_git(git, repository,
+        {L"status", L"--porcelain=v1", L"-z", L"--untracked-files=no", L"--no-renames", L"--", folder});
+    if (!status.ok()) {
+        result.error = status.error();
+        return false;
+    }
+    const auto name_less = [](std::wstring_view a, std::wstring_view b) {
+        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_LESS_THAN;
+    };
+    std::set<std::wstring, decltype(name_less)> candidates(name_less), deleted(name_less);
+    for (const auto& file : removed) candidates.insert(file.generic_wstring());
+    std::string pathspec;
+    const std::string_view changes = status.text;
+    for (std::size_t start = 0; start < changes.size();) {
+        const auto end = changes.find('\0', start);
+        const auto entry = changes.substr(start, end - start);
+        if (entry.size() > 3 && (entry[0] == 'D' || entry[1] == 'D')) {
+            const auto path = to_utf16(entry.substr(3));
+            if (candidates.contains(path) && GetFileAttributesW((repository / path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+                const auto error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                    deleted.insert(path);
+                    pathspec.append(entry.substr(3));
+                    pathspec += '\0';
+                }
+            }
+        }
+        if (end == changes.npos) break;
+        start = end + 1;
+    }
+    if (deleted.empty() || !check_other_staged(git, repository, result,
+        [&](const std::wstring& path) { return deleted.contains(path); })) return false;
+
+    const auto committed = run_git(git, repository,
+        {L"commit", L"--only", L"-m", commit_message(L"清理无效图片 " + folder),
+         L"--pathspec-from-file=-", L"--pathspec-file-nul"}, 30s, {}, pathspec);
+    if (!committed.ok()) result.error = committed.error();
+    return committed.ok();
 }
 
 std::wstring push_current_branch(const Path& git, const Path& repository) {
@@ -306,16 +422,21 @@ GitWorkspace::~GitWorkspace() {
 }
 
 void GitWorkspace::pull(HWND owner, const Path& repository) {
-    enqueue(owner, {repository, {}, Operation::pull, Clock::now()});
+    enqueue(owner, {repository, {}, {}, Operation::pull, Clock::now()});
 }
 
-void GitWorkspace::saved(HWND owner, const Path& repository, const Path& relative_file) {
+void GitWorkspace::saved(HWND owner, const Path& repository, const Path& relative_file, const Path& relative_assets) {
     if (relative_file.empty() || relative_file.has_root_path()) return;
-    enqueue(owner, {repository, relative_file, Operation::commit, Clock::now() + 750ms});
+    enqueue(owner, {repository, relative_file, relative_assets, Operation::commit, Clock::now() + 750ms});
+}
+
+void GitWorkspace::cleaned(HWND owner, const Path& repository, const Path& relative_assets, std::vector<Path> removed) {
+    if (relative_assets.empty() || relative_assets.has_root_path() || removed.empty()) return;
+    enqueue(owner, {repository, {}, relative_assets, Operation::cleanup, Clock::now(), std::move(removed)});
 }
 
 void GitWorkspace::status(HWND owner, const Path& repository) {
-    enqueue(owner, {repository, {}, Operation::status, Clock::now()});
+    enqueue(owner, {repository, {}, {}, Operation::status, Clock::now()});
 }
 
 bool GitWorkspace::syncing(const Path& repository) {
@@ -335,8 +456,11 @@ void GitWorkspace::enqueue(HWND owner, Job job) {
                    workspace_name_equal(next.repository.native(), job.repository.native()) &&
                    workspace_name_equal(next.file.native(), job.file.native());
         });
-        if (existing == pending_.end()) pending_.push_back(std::move(job));
-        else existing->ready = job.ready;
+        if (existing == pending_.end() || job.operation == Operation::cleanup) pending_.push_back(std::move(job));
+        else {
+            existing->assets = std::move(job.assets);
+            existing->ready = job.ready;
+        }
         if (!worker_.joinable()) worker_ = std::thread([this, owner] { run(owner); });
     }
     wake_.notify_one();
@@ -383,8 +507,11 @@ void GitWorkspace::run(HWND owner) {
             if (job.operation == Operation::pull) {
                 const auto output = run_git(git, job.repository, {L"pull", L"--ff-only", L"--no-rebase", L"--no-autostash"}, 45s);
                 if (!output.ok()) result.error = output.error();
-            } else if (job.operation == Operation::commit) {
-                if (commit_file(git, job.repository, job.file, result)) {
+            } else if (job.operation == Operation::commit || job.operation == Operation::cleanup) {
+                const auto committed = job.operation == Operation::cleanup
+                    ? commit_asset_cleanup(git, job.repository, job.assets, job.removed, result)
+                    : commit_file(git, job.repository, job.file, job.assets, result);
+                if (committed) {
                     result.error = push_current_branch(git, job.repository);
                     if (!result.error.empty()) result.operation = Operation::push;
                 }
