@@ -18,7 +18,7 @@ std::filesystem::path git_repository(const std::filesystem::path& workspace);
 
 class GitWorkspace {
 public:
-    enum class Operation { pull, commit, status };
+    enum class Operation { pull, commit, push, status };
     struct Result {
         std::filesystem::path repository;
         Operation operation;

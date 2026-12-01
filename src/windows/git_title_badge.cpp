@@ -9,6 +9,7 @@ namespace zort {
 namespace {
 
 constexpr int badge_size = 16;
+constexpr int badge_gap = 14;
 constexpr unsigned animation_ms = 80;
 constexpr unsigned spinner_steps = 8;
 
@@ -132,7 +133,7 @@ void GitTitleBadge::update(HWND owner, std::wstring_view title, GitTitleState st
         measured_title_ = title;
     }
     const auto size = MulDiv(badge_size, dpi, 96);
-    const POINT position{caption.left + title_width_ + MulDiv(8, dpi, 96),
+    const POINT position{caption.left + title_width_ + MulDiv(badge_gap, dpi, 96),
                          caption.top + (caption.bottom - caption.top - size) / 2};
     auto right = caption.right;
     for (int button = 2; button <= CCHILDREN_TITLEBAR; ++button) {

@@ -215,19 +215,19 @@ std::wstring commit_message(const std::wstring& file) {
     return message;
 }
 
-void commit_file(const Path& git, const Path& repository, const Path& file, GitWorkspace::Result& result) {
+bool commit_file(const Path& git, const Path& repository, const Path& file, GitWorkspace::Result& result) {
     const auto name = file.generic_wstring();
     const auto status = run_git(git, repository, {L"status", L"--porcelain=v1", L"--untracked-files=all", L"--no-renames", L"--", name});
     if (!status.ok()) {
         result.error = status.error();
-        return;
+        return false;
     }
-    if (status.text.empty()) return;
+    if (status.text.empty()) return false;
 
     const auto staged = run_git(git, repository, {L"diff", L"--cached", L"--name-only", L"--no-renames", L"-z"});
     if (!staged.ok()) {
         result.error = staged.error();
-        return;
+        return false;
     }
     const std::string_view paths = staged.text;
     for (std::size_t start = 0; start < paths.size();) {
@@ -245,15 +245,40 @@ void commit_file(const Path& git, const Path& repository, const Path& file, GitW
         const auto added = run_git(git, repository, {L"add", L"--intent-to-add", L"--", name});
         if (!added.ok()) {
             result.error = added.error();
-            return;
+            return false;
         }
     }
     const auto committed = run_git(git, repository, {L"commit", L"--only", L"-m", commit_message(name), L"--", name});
-    if (committed.ok()) return;
+    if (committed.ok()) return true;
     // A staged file may already match HEAD on disk, or another tool may have just committed it.
     const auto differs = run_git(git, repository, {L"diff", L"--quiet", L"HEAD", L"--", name});
     if (!differs.ok()) result.error = committed.error();
     else result.other_staged = false;
+    return false;
+}
+
+std::wstring push_current_branch(const Path& git, const Path& repository) {
+    const auto branch = run_git(git, repository, {L"symbolic-ref", L"--quiet", L"HEAD"});
+    if (!branch.ok()) {
+        return branch.exit_code == 1 && branch.launch_error.empty()
+            ? L"当前处于分离 HEAD 状态。请将提交保留到有上游的分支后手动推送。" : branch.error();
+    }
+    const auto local = to_utf16(std::string_view(branch.text).substr(0, branch.text.find_first_of("\r\n")));
+    const auto upstream = run_git(git, repository, {L"for-each-ref", L"--count=1",
+        L"--format=%(upstream:remotename)%09%(upstream:remoteref)", local});
+    if (!upstream.ok()) return upstream.error();
+
+    const std::string_view destination = upstream.text;
+    const auto separator = destination.find('\t');
+    if (separator == destination.npos || separator == 0) return L"请为当前分支配置远程上游。";
+    const auto remote = to_utf16(destination.substr(0, separator));
+    const auto target = to_utf16(destination.substr(separator + 1, destination.find_first_of("\r\n") - separator - 1));
+    if (remote == L"." || !target.starts_with(L"refs/heads/")) return L"请为当前分支配置远程上游分支。";
+
+    // Use an explicit refspec to push only the branch configured as the upstream.
+    const auto pushed = run_git(git, repository, {L"-c", L"remote." + remote + L".mirror=false",
+        L"push", L"--no-follow-tags", L"--recurse-submodules=no", L"--", remote, local + L":" + target}, 45s);
+    return pushed.ok() ? std::wstring{} : pushed.error();
 }
 
 }  // namespace
@@ -359,7 +384,10 @@ void GitWorkspace::run(HWND owner) {
                 const auto output = run_git(git, job.repository, {L"pull", L"--ff-only", L"--no-rebase", L"--no-autostash"}, 45s);
                 if (!output.ok()) result.error = output.error();
             } else if (job.operation == Operation::commit) {
-                commit_file(git, job.repository, job.file, result);
+                if (commit_file(git, job.repository, job.file, result)) {
+                    result.error = push_current_branch(git, job.repository);
+                    if (!result.error.empty()) result.operation = Operation::push;
+                }
             }
             if (result.error.empty() || (job.operation == Operation::pull && !git.empty())) {
                 const auto status = run_git(git, job.repository, {L"status", L"--porcelain=v1", L"--untracked-files=normal"});

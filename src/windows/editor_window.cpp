@@ -1475,6 +1475,7 @@ void EditorWindow::process_git_results() {
                 switch (result.operation) {
                 case GitWorkspace::Operation::pull: notice = L"Git 拉取失败。"; break;
                 case GitWorkspace::Operation::commit: notice = L"Git 提交或状态检查失败。"; break;
+                case GitWorkspace::Operation::push: notice = L"Git 推送失败，本地提交已保留。"; break;
                 case GitWorkspace::Operation::status: notice = L"Git 状态检查失败。"; break;
                 }
                 notice += L"\n请手动修复仓库的 Git 冲突或配置后重试。\n\n";
