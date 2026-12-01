@@ -1,3 +1,5 @@
 #pragma once
 
 #define IDI_ZORT 101
+#define IDD_RENAME_WORKSPACE_ITEM 102
+#define IDC_WORKSPACE_ITEM_NAME 1001

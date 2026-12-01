@@ -112,6 +112,7 @@ private:
     void paint();
     void paint_document();
     void draw_row(std::size_t row, float y, float height, const Area& area, Position caret);
+    void draw_code_background(std::size_t row, float y, float height, const Area& area, bool continues_above);
     void draw_pictures(IDWriteTextLayout* text, std::span<const InlinePicture> pictures, float x, float y);
     void draw_selection(const Layout& row, std::size_t index, float x, float y, const Area& area);
     void draw_composition(const Layout& row, float x, float y);
@@ -120,11 +121,11 @@ private:
     void draw_block(const Layout&, const Area&, float y, float x);
     void draw_styled_text(const Layout&, float x, float y);
     void draw_code_text(Layout&, std::size_t row, float x, float y);
-    D2D1_RECT_F language_tag_bounds(float y, const Area& bounds) const;
-    std::optional<std::size_t> language_tag_at(float x, float y, const Area& bounds);
-    void open_language_field(std::size_t row);
-    void position_language_field();
-    void close_language_field(bool apply, bool focus_editor = false);
+    bool draw_language_popup(const Area& bounds, Position caret, std::size_t visible_end);
+    bool language_popup_at(float x, float y) const;
+    bool open_language_field();
+    bool language_has_focus() const;
+    void close_language_field(bool apply, bool focus_editor = false, bool keep_open = false);
     std::vector<Control> toolbar(const Area&) const;
     D2D1_RECT_F panel_bounds(const Area&) const;
     std::vector<Control> panel_controls(const Area&) const;
@@ -139,6 +140,7 @@ private:
     bool initialize_workspace();
     static LRESULT CALLBACK render_host_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     LRESULT tree_notify(NMHDR* event);
+    void workspace_item_command(UINT command, std::filesystem::path target);
     void resize_workspace();
     void resize_sidebar(float width);
     void set_workspace(std::filesystem::path root);
@@ -214,6 +216,11 @@ private:
     HFONT language_font_{};
     std::optional<std::size_t> language_row_;
     std::uint64_t language_stamp_{};
+    std::uint64_t language_revision_{};
+    std::size_t language_block_end_{};
+    int language_font_height_{};
+    D2D1_RECT_F language_popup_{};
+    std::wstring language_label_;
     HIMAGELIST tree_icons_{};
     HFONT tree_font_{};
     UINT find_message_{};

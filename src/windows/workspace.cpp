@@ -290,7 +290,7 @@ void EditorWindow::draw_sidebar(HDC dc, const Area& a) {
 
 float EditorWindow::row_x(const Layout& row, const Area& a) const {
     auto x = text_x(a);
-    if (row.projection.kind == RowKind::code) x += code_padding;
+    if (row.projection.kind == RowKind::code || row.projection.kind == RowKind::fence_open) x += code_padding;
     if (row.projection.paragraph.kind != ParagraphKind::text && row.projection.paragraph.kind != ParagraphKind::rule) {
         x += 27.0f + static_cast<float>(std::min<std::size_t>(row.projection.paragraph.indent, 24)) * 7;
     }
@@ -672,6 +672,32 @@ LRESULT EditorWindow::tree_notify(NMHDR* event) {
     if (event->hwndFrom != tree_) return 0;
     if (event->code == TVN_DELETEITEMW) {
         delete reinterpret_cast<Entry*>(reinterpret_cast<NMTREEVIEWW*>(event)->itemOld.lParam);
+    } else if (event->code == NM_RCLICK) {
+        const auto position = GetMessagePos();
+        const POINT screen{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+        TVHITTESTINFO hit{screen};
+        ScreenToClient(tree_, &hit.pt);
+        TreeView_HitTest(tree_, &hit);
+        const auto* selected = entry(tree_, hit.hItem);
+        if (!selected) return 0;
+        const auto target = selected->path;
+        const auto menu = CreatePopupMenu();
+        if (!menu) return 0;
+        for (const auto& item : workspace_item_menu) AppendMenuW(menu, MF_STRING, item.command, item.label);
+        const auto command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                               screen.x, screen.y, window_, nullptr);
+        DestroyMenu(menu);
+        if (command) workspace_item_command(static_cast<UINT>(command), target);
+        return TRUE;
+    } else if (event->code == NM_CLICK) {
+        const auto position = GetMessagePos();
+        TVHITTESTINFO hit{{GET_X_LPARAM(position), GET_Y_LPARAM(position)}};
+        ScreenToClient(tree_, &hit.pt);
+        TreeView_HitTest(tree_, &hit);
+        const auto* selected = entry(tree_, hit.hItem);
+        if (selected && selected->directory && !(hit.flags & TVHT_ONITEMBUTTON)) {
+            if (TreeView_Expand(tree_, hit.hItem, TVE_TOGGLE)) return TRUE;
+        }
     } else if (event->code == TVN_ITEMEXPANDINGW) {
         const auto* change = reinterpret_cast<NMTREEVIEWW*>(event);
         auto* node = reinterpret_cast<Entry*>(change->itemNew.lParam);

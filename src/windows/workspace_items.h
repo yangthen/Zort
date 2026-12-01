@@ -13,6 +13,12 @@ struct ChromeItem {
     float width{32};
 };
 
+inline constexpr std::array workspace_item_menu{
+    ChromeItem{rename_workspace_item, L"重命名", L""},
+    ChromeItem{delete_workspace_item, L"删除", L""},
+    ChromeItem{reveal_workspace_item, L"打开文件位置", L""}
+};
+
 inline constexpr std::array toolbar_items{
     ChromeItem{undo_edit, L"撤销", L"\ue7a7"}, ChromeItem{redo_edit, L"重做", L"\ue7a6"},
     ChromeItem{0, L"", L"", 9}, ChromeItem{choose_paragraph, L"段落样式", L"", 78},

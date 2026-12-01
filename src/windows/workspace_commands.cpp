@@ -1,7 +1,16 @@
 #include "windows/editor_window.h"
+#include "windows/resources/resource.h"
 
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
+
+#ifdef ZORT_WINUI
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.System.h>
+#endif
 
 #include <algorithm>
 #include <cwchar>
@@ -10,6 +19,127 @@ namespace zort {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+struct RenameItemFields {
+    std::wstring name;
+    int selection_end;
+};
+
+INT_PTR CALLBACK rename_item_dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        const auto& fields = *reinterpret_cast<const RenameItemFields*>(lparam);
+        const auto input = GetDlgItem(window, IDC_WORKSPACE_ITEM_NAME);
+        SendMessageW(input, EM_SETLIMITTEXT, 255, 0);
+        SetWindowTextW(input, fields.name.c_str());
+        SetFocus(input);
+        SendMessageW(input, EM_SETSEL, 0, fields.selection_end);
+        return FALSE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wparam) == IDCANCEL) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(wparam) != IDOK) return FALSE;
+
+    wchar_t text[256]{};
+    GetDlgItemTextW(window, IDC_WORKSPACE_ITEM_NAME, text, static_cast<int>(std::size(text)));
+    const std::wstring_view name(text);
+    if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
+        name.find_first_of(L"\\/:*?\"<>|") != name.npos ||
+        std::ranges::any_of(name, [](wchar_t ch) { return ch < 32; })) {
+        MessageBoxW(window, L"请输入有效的 Windows 文件或文件夹名称。", L"重命名", MB_OK | MB_ICONWARNING);
+        SetFocus(GetDlgItem(window, IDC_WORKSPACE_ITEM_NAME));
+        return TRUE;
+    }
+
+    auto* fields = reinterpret_cast<RenameItemFields*>(GetWindowLongPtrW(window, DWLP_USER));
+    fields->name = name;
+    EndDialog(window, IDOK);
+    return TRUE;
+}
+
+HRESULT recycle_workspace_item(HWND owner, const std::filesystem::path& target) {
+    ComPtr<IShellItem> item;
+    auto result = SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(&item));
+    if (FAILED(result)) return result;
+
+    ComPtr<IFileOperation> operation;
+    result = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&operation));
+    if (FAILED(result)) return result;
+    result = operation->SetOwnerWindow(owner);
+    if (SUCCEEDED(result)) result = operation->SetOperationFlags(FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD |
+        FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOFX_EARLYFAILURE);
+    if (SUCCEEDED(result)) result = operation->DeleteItem(item.Get(), nullptr);
+    if (SUCCEEDED(result)) result = operation->PerformOperations();
+    if (FAILED(result)) return result;
+
+    BOOL aborted{};
+    result = operation->GetAnyOperationsAborted(&aborted);
+    if (FAILED(result)) return result;
+    if (aborted) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) return E_FAIL;
+    const auto error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(error);
+}
+
+HRESULT reveal_in_explorer(HWND owner, std::filesystem::path target) {
+    target.make_preferred();
+    if (target.has_filename()) {
+        PIDLIST_ABSOLUTE item{};
+        if (SUCCEEDED(SHParseDisplayName(target.c_str(), nullptr, &item, 0, nullptr))) {
+            const auto result = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+            CoTaskMemFree(item);
+            if (SUCCEEDED(result)) return result;
+        }
+    }
+
+    const auto directory = target.has_filename() ? target.parent_path() : target;
+    SHELLEXECUTEINFOW open{sizeof(open)};
+    open.fMask = SEE_MASK_FLAG_NO_UI;
+    open.hwnd = owner;
+    open.lpVerb = L"open";
+    open.lpFile = directory.c_str();
+    open.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&open)) return S_OK;
+    const auto error = GetLastError();
+    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
+void show_explorer_error(HWND owner, const std::filesystem::path& target, HRESULT result) {
+    wchar_t code[11]{};
+    swprintf_s(code, L"0x%08lX", static_cast<unsigned long>(result));
+    auto message = L"无法在文件资源管理器中打开此位置。\n\n" + target.native() +
+        L"\n\nWindows 错误代码 " + code;
+    if (result == E_ACCESSDENIED) {
+        message += L"（拒绝访问）。如果 Zort 在受限环境中运行，请从文件资源管理器重新启动 Zort。";
+    }
+    MessageBoxW(owner, message.c_str(), L"Zort", MB_OK | MB_ICONWARNING);
+}
+
+#ifdef ZORT_WINUI
+winrt::fire_and_forget reveal_with_launcher(HWND owner, std::filesystem::path target, bool is_folder) {
+    using namespace winrt::Windows::Storage;
+    using namespace winrt::Windows::System;
+    try {
+        target.make_preferred();
+        const auto directory = target.has_filename() ? target.parent_path() : target;
+        const FolderLauncherOptions options;
+        winrt::check_hresult(options.as<IInitializeWithWindow>()->Initialize(owner));
+        if (target.has_filename()) {
+            IStorageItem item{nullptr};
+            if (is_folder) item = co_await StorageFolder::GetFolderFromPathAsync(target.native());
+            else item = co_await StorageFile::GetFileFromPathAsync(target.native());
+            options.ItemsToSelect().Append(item);
+        }
+        if (co_await Launcher::LaunchFolderPathAsync(directory.native(), options)) co_return;
+    } catch (const winrt::hresult_error&) {
+        // The shell already reported access denied. Show that result if the launcher also refuses.
+    }
+    if (IsWindow(owner)) show_explorer_error(owner, target, E_ACCESSDENIED);
+}
+#endif
 
 std::filesystem::path pick_path(HWND owner, bool folder, const std::filesystem::path& current) {
     ComPtr<IFileOpenDialog> dialog;
@@ -231,6 +361,99 @@ void EditorWindow::toggle_task(std::size_t row) {
     const auto pos = alignment.begin + open + 1;
     const Position caret{row, alignment.begin + prefix.content};
     replace({row, pos}, {row, pos + 1}, prefix.checked ? " " : "x", Selection{caret, caret});
+}
+
+void EditorWindow::workspace_item_command(UINT id, std::filesystem::path target) {
+    if (target.empty() || workspace_.empty() || closing_git_) return;
+    close_language_field(true);
+    close_link_form(true);
+
+    target = target.lexically_normal();
+    if (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
+    auto root = workspace_.lexically_normal();
+    if (!root.has_filename() && root.has_relative_path()) root = root.parent_path();
+    const bool workspace_root = workspace_name_equal(root.native(), target.native());
+    if (!workspace_root && !workspace_relative(root, target)) return;
+
+    const auto attributes = GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(window_, L"该项目已移动或不存在。", L"Zort", MB_OK | MB_ICONWARNING);
+        set_workspace(workspace_);
+        sync_workspace(false);
+        return;
+    }
+
+    if (id == reveal_workspace_item) {
+        const auto result = reveal_in_explorer(window_, target);
+#ifdef ZORT_WINUI
+        if (result == E_ACCESSDENIED) {
+            reveal_with_launcher(window_, target, (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            return;
+        }
+#endif
+        if (FAILED(result)) show_explorer_error(window_, target, result);
+        return;
+    }
+    if (id != rename_workspace_item && id != delete_workspace_item) return;
+    if (!target.has_relative_path()) {
+        MessageBoxW(window_, L"磁盘根目录无法重命名或移入回收站。", L"Zort", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const auto relative_in_folder = workspace_relative(target, path_);
+    const bool same_file = !path_.empty() && workspace_name_equal(target.native(), path_.native());
+    const bool affects_document = same_file || relative_in_folder.has_value();
+    if (id == rename_workspace_item) {
+        auto filename = target.filename().wstring();
+        const auto selection_end = (attributes & FILE_ATTRIBUTE_DIRECTORY) ? filename.size() : target.stem().native().size();
+        RenameItemFields fields{filename, static_cast<int>(selection_end)};
+        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_RENAME_WORKSPACE_ITEM),
+                            window_, rename_item_dialog, reinterpret_cast<LPARAM>(&fields)) != IDOK ||
+            fields.name == filename) return;
+
+        const auto renamed = target.parent_path() / fields.name;
+        if (!MoveFileExW(target.c_str(), renamed.c_str(), 0)) {
+            const auto error = GetLastError();
+            const auto text = error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
+                ? L"同一文件夹中已有这个名称。" : L"无法重命名。请检查名称、权限，或该项目是否被其他程序占用。";
+            MessageBoxW(window_, text, L"重命名", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (affects_document) {
+            path_ = same_file ? renamed : renamed / *relative_in_folder;
+            cache_.clear();
+            update_title();
+            update_scroll();
+            refresh();
+        }
+        set_workspace(workspace_root ? renamed : workspace_);
+    } else {
+        auto prompt = L"将「" + target.filename().wstring() + L"」移入回收站？";
+        if (affects_document && document_.state() != saved_state_) {
+            prompt += L"\n\n当前文档的未保存修改也将丢失。";
+        }
+        if (MessageBoxW(window_, prompt.c_str(), L"删除", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+
+        const auto recycled = recycle_workspace_item(window_, target);
+        if (recycled == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        if (FAILED(recycled)) {
+            MessageBoxW(window_, L"无法将此项目移入回收站。请检查权限，或该项目是否被其他程序占用。",
+                        L"删除", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (affects_document) {
+            document_.reset({});
+            path_.clear();
+            file_stamp_.reset();
+            saved_state_ = document_.state();
+            opened_at_.reset();
+            edited_at_.reset();
+            reset_view();
+        }
+        set_workspace(workspace_root ? std::filesystem::path{} : workspace_);
+    }
+    sync_workspace(false);
+    refresh_git_status(true);
+    if (GetActiveWindow() == window_) SetFocus(window_);
 }
 
 bool EditorWindow::workspace_command(UINT id) {

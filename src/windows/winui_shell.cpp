@@ -290,6 +290,8 @@ struct WinUiShell::State {
     }
 
     void close() {
+        language_visible = false;
+        language_form.close();
         link_form.close();
         toolbar.close();
         menu_bar.close();
@@ -498,6 +500,7 @@ struct WinUiShell::State {
         build_sidebar();
         build_scrollbar();
         build_forms();
+        build_language_form();
     }
 
     Grid surface(BYTE r, BYTE g, BYTE b) {
@@ -650,13 +653,45 @@ struct WinUiShell::State {
         });
         tree.Expanding([this](auto const&, TreeViewExpandingEventArgs const& args) { populate(args.Node()); });
         tree.ItemInvoked([this](auto const&, TreeViewItemInvokedEventArgs const& args) {
-            auto node = args.InvokedItem().try_as<TreeViewNode>();
-            if (!node || node.HasUnrealizedChildren() || node.HasChildren()) return;
+            const auto node = args.InvokedItem().try_as<TreeViewNode>();
+            if (!node) return;
+            if (node.HasUnrealizedChildren() || node.HasChildren()) {
+                node.IsExpanded(!node.IsExpanded());
+                return;
+            }
             const auto path = node_path(node);
             const auto attributes = GetFileAttributesW(path.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return;
             requested_file = path;
             PostMessageW(owner, winui_file_message, 0, 0);
+        });
+        MenuFlyout item_menu;
+        item_menu.ShouldConstrainToRootBounds(false);
+        for (const auto& item : workspace_item_menu) {
+            MenuFlyoutItem entry;
+            entry.Text(item.label);
+            set_pointer_feedback(entry, L"MenuFlyoutItemBackgroundPointerOver", L"MenuFlyoutItemBackgroundPressed");
+            entry.Click([this, command = item.command](auto const&, auto const&) {
+                requested_workspace_item = {command, context_path};
+                PostMessageW(owner, winui_workspace_item_message, 0, 0);
+            });
+            item_menu.Items().Append(entry);
+        }
+        tree.RightTapped([this, item_menu](auto const&, const Xaml::Input::RightTappedRoutedEventArgs& args) {
+            for (auto element = args.OriginalSource().try_as<DependencyObject>(); element && element != tree;
+                 element = Media::VisualTreeHelper::GetParent(element)) {
+                const auto item = element.try_as<TreeViewItem>();
+                if (!item) continue;
+                const auto node = tree.NodeFromContainer(item);
+                if (!node) continue;
+                context_path = node_path(node);
+                FlyoutShowOptions options;
+                options.Position(box_value(args.GetPosition(item)).as<winrt::Windows::Foundation::IReference<winrt::Windows::Foundation::Point>>());
+                options.Placement(FlyoutPlacementMode::BottomEdgeAlignedLeft);
+                item_menu.ShowAt(item, options);
+                args.Handled(true);
+                return;
+            }
         });
         root.Children().Append(tree);
 
@@ -942,7 +977,47 @@ struct WinUiShell::State {
         frame.Background(Media::SolidColorBrush{ColorHelper::FromArgb(255, 255, 255, 255)});
         frame.BorderBrush(Media::SolidColorBrush{ColorHelper::FromArgb(255, 222, 223, 230)});
         frame.Child(content);
-        link_form.source.Content(frame);
+
+        // Fill the island behind the rounded border so its transparent corners match the editor.
+        const auto [r, g, b] = editor_paper_rgb;
+        Grid backing;
+        backing.Background(Media::SolidColorBrush{ColorHelper::FromArgb(255, r, g, b)});
+        backing.Children().Append(frame);
+        link_form.source.Content(backing);
+    }
+
+    void build_language_form() {
+        language_form.initialize(GetWindowIdFromWindow(owner));
+        language_input = TextBox{};
+        language_input.MaxLength(128);
+        language_input.PlaceholderText(L"设置语言");
+        language_input.VerticalAlignment(VerticalAlignment::Top);
+        Automation::AutomationProperties::SetName(language_input, L"代码块语言");
+        const auto cursor = InputSystemCursor::Create(InputSystemCursorShape::IBeam);
+        language_input.Loaded([cursor](const auto& sender, const RoutedEventArgs&) {
+            set_pointer_cursor(sender.template as<UIElement>(), cursor);
+        });
+        language_input.KeyDown([this](auto const&, const Xaml::Input::KeyRoutedEventArgs& args) {
+            using winrt::Windows::System::VirtualKey;
+            if (args.Key() != VirtualKey::Enter && args.Key() != VirtualKey::Escape) return;
+            args.Handled(true);
+            post(args.Key() == VirtualKey::Enter ? winui_apply_language : winui_cancel_language);
+        });
+        language_input.LostFocus([this](auto const&, auto const&) {
+            if (language_visible) post(winui_apply_language);
+        });
+
+        const auto [r, g, b] = editor_paper_rgb;
+        const auto backing = surface(r, g, b);
+        set_pointer_cursor(backing, cursor);
+        backing.Children().Append(language_input);
+        language_form.source.Content(backing);
+
+        // Let the XAML island lay out and paint before it is moved over the document.
+        const auto dpi = GetDpiForWindow(owner);
+        const auto width = MulDiv(static_cast<int>(language_popup_width), dpi, 96);
+        const auto height = MulDiv(static_cast<int>(language_popup_height), dpi, 96);
+        language_form.resize({-width, 0, 0, height});
     }
 
     void layout(double width, double height, bool sidebar_visible) {
@@ -968,7 +1043,7 @@ struct WinUiShell::State {
     HWND owner;
     Dispatching::DispatcherQueueController dispatcher{nullptr};
     com_ptr<ShellApplication> application;
-    Island toolbar, menu_bar, sidebar, scrollbar, link_form;
+    Island toolbar, menu_bar, sidebar, scrollbar, link_form, language_form;
     TreeView tree{nullptr};
     InputCursor sidebar_cursor{nullptr};
     Button folder_button{nullptr};
@@ -981,8 +1056,13 @@ struct WinUiShell::State {
     TextBox find_box{nullptr};
     TextBox link_label{nullptr};
     TextBox link_box{nullptr};
+    TextBox language_input{nullptr};
+    bool language_visible{};
+    std::wstring language_document_value;
     Button link_submit{nullptr};
     std::filesystem::path requested_file;
+    std::filesystem::path context_path;
+    std::pair<UINT, std::filesystem::path> requested_workspace_item;
     std::optional<std::filesystem::path> pending_selection;
     std::vector<FrameworkElement> tools;
     Button workspace{nullptr};
@@ -1051,6 +1131,10 @@ void WinUiShell::select_file(const std::filesystem::path& relative) {
 
 std::filesystem::path WinUiShell::take_file() { return std::exchange(state_->requested_file, {}); }
 
+std::pair<UINT, std::filesystem::path> WinUiShell::take_workspace_item_command() {
+    return std::exchange(state_->requested_workspace_item, {});
+}
+
 void WinUiShell::set_scroll(std::size_t top, std::size_t total, std::size_t page) {
     const auto remaining = total > page ? total - page : 0;
     state_->scroll.Maximum(static_cast<double>(remaining));
@@ -1088,7 +1172,7 @@ void WinUiShell::focus() {
 
 bool WinUiShell::owns_window(HWND window) const {
     return state_->toolbar.owns(window) || state_->menu_bar.owns(window) || state_->sidebar.owns(window) ||
-           state_->scrollbar.owns(window) || state_->link_form.owns(window);
+           state_->scrollbar.owns(window) || state_->link_form.owns(window) || language_owns_window(window);
 }
 
 bool WinUiShell::pre_translate(const MSG& message) const {
@@ -1142,6 +1226,40 @@ bool WinUiShell::link_contains(POINT point) const {
 }
 
 bool WinUiShell::link_has_focus() const { return state_->link_form.owns(GetFocus()); }
+
+void WinUiShell::show_language(RECT bounds, std::wstring_view value) {
+    auto& form = state_->language_form;
+    const bool open = language_open();
+    if (!open || state_->language_document_value != value) {
+        state_->language_document_value = value;
+        restore_language_value(value);
+    }
+    if (!open || !EqualRect(&form.bounds, &bounds)) {
+        state_->language_visible = true;
+        form.resize(bounds);
+        SetWindowPos(form.window, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    }
+}
+
+void WinUiShell::hide_language() {
+    if (!state_->language_visible) return;
+    state_->language_visible = false;
+    state_->language_form.resize({});
+}
+
+bool WinUiShell::language_open() const { return state_->language_visible; }
+
+bool WinUiShell::language_has_focus() const {
+    return language_open() && (state_->language_input.FocusState() != FocusState::Unfocused || language_owns_window(GetFocus()));
+}
+
+bool WinUiShell::language_owns_window(HWND window) const {
+    return window && language_open() && state_->language_form.owns(window);
+}
+
+std::wstring WinUiShell::language_value() const { return state_->language_input.Text().c_str(); }
+
+void WinUiShell::restore_language_value(std::wstring_view value) { state_->language_input.Text(hstring{value}); }
 
 void WinUiShell::show_menu(bool view) {
     const auto button = view ? state_->view_button : state_->file_button;
