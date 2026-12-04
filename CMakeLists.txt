@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Zort VERSION 0.1.1 LANGUAGES CXX)
+project(Zort VERSION 0.1.2 LANGUAGES CXX)
 
 set(lexilla_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lexilla")
 add_library(zort_lexilla STATIC
