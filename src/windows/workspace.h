@@ -19,12 +19,14 @@ enum Command : UINT {
     choose_date, date_only, date_time, choose_emoji, emoji_smile, emoji_check, emoji_idea, emoji_star,
     insert_link, insert_rule, insert_note_link, insert_callout,
     rename_workspace_item, delete_workspace_item, reveal_workspace_item, cleanup_images,
+    theme_native, theme_white_jade, sync_git,
     first_text_color = 200
 };
 
 inline constexpr wchar_t paragraph_font_family[] = L"Segoe UI";
 inline constexpr std::array paragraph_font_sizes{17.0f, 29.0f, 25.0f, 22.0f, 19.0f, 17.0f, 16.0f};
 inline constexpr std::array<BYTE, 3> editor_paper_rgb{254, 254, 252};
+enum class EditorTheme { native, white_jade };
 inline constexpr float language_popup_height = 34.0f;
 inline constexpr float language_popup_width = 148.0f;
 

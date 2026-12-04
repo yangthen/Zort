@@ -1,5 +1,6 @@
 #include "windows/editor_window.h"
 #include "windows/resources/resource.h"
+#include "windows/window_session.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -357,7 +358,7 @@ void EditorWindow::cleanup_workspace_images() {
         MessageBoxW(window_, L"请先打开一个工作区文件夹。", title, MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (!startup_pull_.empty()) {
+    if (!pull_repository_.empty()) {
         MessageBoxW(window_, L"请等待 Git 同步完成后再清理图片。", title, MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -665,6 +666,11 @@ bool EditorWindow::workspace_command(UINT id) {
         }
         break;
     case cleanup_images: cleanup_workspace_images(); break;
+    case theme_native: case theme_white_jade:
+        set_theme(id == theme_white_jade ? EditorTheme::white_jade : EditorTheme::native);
+        save_editor_theme(theme_);
+        break;
+    case sync_git: pull_workspace(); break;
     case toggle_sidebar: sidebar_open_ = !sidebar_open_; resize_workspace(); ensure_visible(); refresh(); break;
     case insert_panel:
 #ifdef ZORT_WINUI

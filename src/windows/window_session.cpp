@@ -1,4 +1,5 @@
 #include "windows/window_session.h"
+#include "windows/workspace.h"
 
 #include <algorithm>
 #include <iomanip>
@@ -9,10 +10,27 @@ namespace {
 
 constexpr wchar_t settings_key[] = L"Software\\Zort";
 constexpr wchar_t session_value[] = L"WindowSessionV1";
+constexpr wchar_t theme_value[] = L"EditorTheme";
 constexpr DWORD max_session_bytes = 256 * 1024;
 constexpr int max_size_dip = 32768;
 
 }  // namespace
+
+EditorTheme read_editor_theme() {
+    DWORD value{}, size = sizeof(value);
+    const auto status = RegGetValueW(HKEY_CURRENT_USER, settings_key, theme_value, RRF_RT_REG_DWORD,
+                                     nullptr, &value, &size);
+    return status == ERROR_SUCCESS && value == 1 ? EditorTheme::white_jade : EditorTheme::native;
+}
+
+void save_editor_theme(EditorTheme theme) {
+    const DWORD value = theme == EditorTheme::white_jade ? 1 : 0;
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, settings_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
+        != ERROR_SUCCESS) return;
+    RegSetValueExW(key, theme_value, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
 
 std::optional<WindowSession> read_window_session() {
     DWORD bytes = 0;

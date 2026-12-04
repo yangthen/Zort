@@ -11,6 +11,8 @@
 
 namespace zort {
 
+enum class EditorTheme;
+
 inline constexpr UINT winui_command_message = WM_APP + 1;
 inline constexpr UINT winui_file_message = WM_APP + 2;
 inline constexpr UINT winui_scroll_message = WM_APP + 3;
@@ -21,6 +23,7 @@ inline constexpr UINT winui_accept_link = 1001;
 inline constexpr UINT winui_cancel_link = 1002;
 inline constexpr UINT winui_apply_language = 1003;
 inline constexpr UINT winui_cancel_language = 1004;
+inline constexpr UINT winui_blur_language = 1005;
 inline constexpr float winui_menu_height = 34.0f;
 inline constexpr float winui_scroll_width = 16.0f;
 
@@ -37,6 +40,7 @@ public:
     void set_scroll(double position, std::size_t total, std::size_t page);
     void set_scroll_position(double position);
     void set_view(bool source, bool workspace_visible);
+    void set_theme(EditorTheme theme);
     void set_paragraph(unsigned level);
     void toggle_insert();
     void show_text_colors();
@@ -45,13 +49,12 @@ public:
     void hide_link();
     bool link_contains(POINT point) const;
     bool link_has_focus() const;
-    void show_language(RECT bounds, std::wstring_view value);
+    bool open_language(float x, float y, float width, std::wstring_view value);
     void hide_language();
     bool language_open() const;
     bool language_has_focus() const;
     bool language_owns_window(HWND window) const;
     std::wstring language_value() const;
-    void restore_language_value(std::wstring_view value);
     void show_menu(bool view);
     std::wstring find_query() const;
     std::wstring link_text() const;

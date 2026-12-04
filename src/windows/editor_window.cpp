@@ -19,6 +19,7 @@ constexpr float document_padding_top = 10.0f;
 constexpr float page_margin = 76.0f;
 constexpr float sidebar_minimum_window_width = 620.0f;
 constexpr float language_popup_gap = 8.0f;
+constexpr float code_first_row_extra = 4.0f;
 constexpr UINT_PTR blink_timer = 1;
 constexpr UINT_PTR repair_timer = 2;
 constexpr UINT_PTR wheel_scroll_timer = 5;
@@ -144,6 +145,10 @@ void create_menu(HWND window) {
     const auto view = CreatePopupMenu();
     AppendMenuW(view, MF_STRING, toggle_view, L"Markdown 源码\tCtrl+Shift+M");
     AppendMenuW(view, MF_STRING, toggle_sidebar, L"显示或隐藏工作区\tCtrl+\\");
+    const auto themes = CreatePopupMenu();
+    AppendMenuW(themes, MF_STRING | MF_CHECKED, theme_native, L"原生");
+    AppendMenuW(themes, MF_STRING, theme_white_jade, L"白玉");
+    AppendMenuW(view, MF_POPUP, reinterpret_cast<UINT_PTR>(themes), L"主题");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"视图(&V)");
     SetMenu(window, menu);
 }
@@ -186,6 +191,7 @@ bool EditorWindow::initialize() {
         create_menu(window_);
     }
     if (!initialize_workspace()) return false;
+    set_theme(read_editor_theme());
     resize_workspace();
     saved_state_ = document_.state();
     update_title();
@@ -260,8 +266,8 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
     case winui_command_message:
         if (wparam == winui_accept_link) { accept_link_form(); return 0; }
         if (wparam == winui_cancel_link) { close_link_form(true); return 0; }
-        if (wparam == winui_apply_language || wparam == winui_cancel_language) {
-            close_language_field(wparam == winui_apply_language, language_has_focus(), true);
+        if (wparam == winui_apply_language || wparam == winui_cancel_language || wparam == winui_blur_language) {
+            close_language_field(wparam != winui_cancel_language, wparam != winui_blur_language);
             return 0;
         }
         if (winui_shell_ && GetActiveWindow() == window_) {
@@ -607,6 +613,7 @@ float EditorWindow::row_advance(std::size_t row, bool request_images) {
         if (kind == RowKind::fence_open && row + 1 < document_.size() &&
             document_.line(row + 1).block.kind == RowKind::code) return 0.0f;
         if (kind == RowKind::table_rule) return 4.0f;
+        if (kind == RowKind::code && first_code_row(row)) return row_height + code_first_row_extra;
         if (kind == RowKind::prose && line.text.find("![") != std::string::npos) {
             return layout(row, request_images).height;
         }
@@ -634,7 +641,12 @@ Position EditorWindow::visual_position(Position position) const {
     return position;
 }
 
-float EditorWindow::row_text_top(const Layout& row) const {
+bool EditorWindow::first_code_row(std::size_t index) const {
+    return index > 0 && document_.line(index - 1).block.kind == RowKind::fence_open;
+}
+
+float EditorWindow::row_text_top(const Layout& row, std::size_t index) const {
+    if (row.projection.kind == RowKind::code && first_code_row(index)) return 7.0f + code_first_row_extra;
     if (row.projection.heading == 1) return 0.0f;
     if (row.projection.heading == 2) return 2.0f;
     if (row.projection.heading == 3) return 4.0f;
@@ -713,7 +725,7 @@ EditorWindow::Layout& EditorWindow::layout(std::size_t row, bool request_images)
                 item.text->SetMaxHeight(item.image_height + row_height);
                 DWRITE_TEXT_METRICS metrics{};
                 if (SUCCEEDED(item.text->GetMetrics(&metrics))) {
-                    item.height = std::max(row_height, row_text_top(item) + metrics.height + 7.0f);
+                    item.height = std::max(row_height, row_text_top(item, row) + metrics.height + 7.0f);
                 }
             }
         }
@@ -758,7 +770,7 @@ void EditorWindow::paint_document() {
         const auto context = canvas_.context();
         context->SetTransform(D2D1::Matrix3x2F::Translation(-static_cast<float>(start_x) / scale_,
                                                            -static_cast<float>(start_y) / scale_));
-        context->Clear(paper);
+        context->Clear(theme_ == EditorTheme::white_jade ? D2D1::ColorF(D2D1::ColorF::White) : paper);
         context->PushAxisAlignedClip(D2D1::RectF(bounds.sidebar, first_row_y(), bounds.width, bounds.bottom),
                                      D2D1_ANTIALIAS_MODE_ALIASED);
         const auto caret = visual_position(selection_.caret);
@@ -777,12 +789,6 @@ void EditorWindow::paint_document() {
         if (winui_shell_) {
             const auto active = cache_.find(caret.row);
             winui_shell_->set_paragraph(active == cache_.end() ? 0 : active->second.projection.heading);
-            if (language_drawn && submitted) {
-                const auto px = [this](float value) { return static_cast<LONG>(std::lround(value * scale_)); };
-                const auto& popup = language_popup_;
-                winui_shell_->show_language({px(popup.left), px(popup.top), px(popup.right), px(popup.bottom)},
-                                            language_label_);
-            }
         }
 #endif
         trim_cache(row);
@@ -830,7 +836,7 @@ void EditorWindow::draw_row(std::size_t index, float y, float height, const Area
     const auto kind = row.projection.kind;
     const auto context = canvas_.context();
     const auto x = row_x(row, bounds);
-    const auto text_y = y + row_text_top(row);
+    const auto text_y = y + row_text_top(row, index);
     if (kind == RowKind::table_rule) { draw_block(row, bounds, y, x); return; }
     if (kind == RowKind::code || kind == RowKind::fence_open) {
         const bool continues_above = kind == RowKind::code && index > 0 &&
@@ -1000,7 +1006,7 @@ bool EditorWindow::draw_language_popup(const Area& bounds, Position caret, std::
 
     auto end = caret.row + 1;
     while (end < visible_end && document_.line(end).block.kind == RowKind::code) ++end;
-    const auto y = visible_row_y(caret.row) + static_cast<float>(end - caret.row) * row_height + language_popup_gap;
+    const auto y = visible_row_y(end) + language_popup_gap;
     const auto left = std::max(bounds.left, bounds.right - language_popup_width);
     if ((end < document_.size() && document_.line(end).block.kind == RowKind::code) ||
         y + language_popup_height > bounds.bottom || bounds.right - left < 48.0f) {
@@ -1025,9 +1031,7 @@ bool EditorWindow::draw_language_popup(const Area& bounds, Position caret, std::
     language_block_end_ = end;
     language_popup_ = D2D1::RectF(left, y, bounds.right, y + language_popup_height);
 
-#ifdef ZORT_WINUI
-    if (winui_shell_) return true;
-#endif
+    // The idle field is part of the document frame. Open a WinUI editor only on click.
     const auto context = canvas_.context();
     const auto shape = D2D1::RoundedRect(language_popup_, 4, 4);
     context->FillRoundedRectangle(shape, canvas_.brush(D2D1::ColorF(D2D1::ColorF::White)));
@@ -1047,13 +1051,13 @@ bool EditorWindow::language_popup_at(float x, float y) const {
 }
 
 bool EditorWindow::open_language_field() {
-#ifdef ZORT_WINUI
-    if (winui_shell_) return false;
-#endif
     if (language_has_focus()) return true;
     close_link_form();
-    const auto px = [this](float unit) { return static_cast<LONG>(unit * scale_ + 0.5f); };
     const auto& box = language_popup_;
+#ifdef ZORT_WINUI
+    if (winui_shell_) return winui_shell_->open_language(box.left, box.top, box.right - box.left, language_label_);
+#endif
+    const auto px = [this](float unit) { return static_cast<LONG>(unit * scale_ + 0.5f); };
     if (!language_field_) {
         language_field_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
                                           0, 0, 0, 0, window_, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1079,7 +1083,7 @@ bool EditorWindow::open_language_field() {
     return true;
 }
 
-void EditorWindow::close_language_field(bool apply, bool focus_editor, bool keep_open) {
+void EditorWindow::close_language_field(bool apply, bool focus_editor) {
     const auto row = std::exchange(language_row_, {});
     if (!row) return;
     language_popup_ = {};
@@ -1088,7 +1092,7 @@ void EditorWindow::close_language_field(bool apply, bool focus_editor, bool keep
     if (winui_shell_) {
         if (!winui_shell_->language_open()) return;
         if (apply) value = winui_shell_->language_value();
-        if (!keep_open) winui_shell_->hide_language();
+        winui_shell_->hide_language();
     } else
 #endif
     {
@@ -1113,13 +1117,6 @@ void EditorWindow::close_language_field(bool apply, bool focus_editor, bool keep
         }
         perform_edit(edit);
     }
-#ifdef ZORT_WINUI
-    if (winui_shell_ && keep_open && *row < document_.size()) {
-        winui_shell_->restore_language_value(to_utf16(fence_language(document_.line(*row))));
-    }
-#else
-    (void)keep_open;
-#endif
     refresh();
 }
 
@@ -1148,7 +1145,7 @@ std::optional<EditorWindow::LinkHit> EditorWindow::link_at(float x, float y, con
     if (!row.text || row.projection.pairs.empty() || y >= top + row.height) return {};
 
     const auto text_x = row_x(row, bounds);
-    const auto text_y = top + row_text_top(row);
+    const auto text_y = top + row_text_top(row, index);
     BOOL trailing{}, inside{};
     DWRITE_HIT_TEST_METRICS hit{};
     if (FAILED(row.text->HitTestPoint(x - text_x, y - text_y, &trailing, &inside, &hit)) || !inside) return {};
@@ -1333,7 +1330,7 @@ void EditorWindow::ensure_visible() {
     const auto& row = layout(target.row);
     const auto offset = row.projection.display_offset(target.byte);
     const auto caret = text_caret(row.text.Get(), offset, row.projection.text.size());
-    if (target.row == top_ && top_offset_ > row_text_top(row) + caret.y) scroll_to(target.row);
+    if (target.row == top_ && top_offset_ > row_text_top(row, target.row) + caret.y) scroll_to(target.row);
     const auto bounds = area();
     const auto right_padding = row.projection.kind == RowKind::code ? code_padding : 0.0f;
     const auto width = std::max(1.0f, bounds.right - bounds.left - right_padding);
@@ -1488,6 +1485,21 @@ void EditorWindow::update_title() {
 
 void EditorWindow::refresh_git_badge() {
     git_badge_.update(window_, title_, git_title_state_);
+}
+
+void EditorWindow::set_theme(EditorTheme theme) {
+    if (theme_ == theme) return;
+    theme_ = theme;
+#ifdef ZORT_WINUI
+    if (winui_shell_) winui_shell_->set_theme(theme);
+    else
+#endif
+    if (const auto menu = GetMenu(window_)) {
+        const auto themes = GetSubMenu(GetSubMenu(menu, 1), 2);
+        CheckMenuRadioItem(themes, theme_native, theme_white_jade,
+                           theme == EditorTheme::white_jade ? theme_white_jade : theme_native, MF_BYCOMMAND);
+    }
+    refresh();
 }
 
 void EditorWindow::reset_view() {
@@ -1652,13 +1664,21 @@ void EditorWindow::open_initial_document(const WindowSession& session, const std
     if (!requested_file.empty()) load(requested_file);
     else if (!session.file.empty()) load(session.file, FileOpen::session_restore);
     ready_for_git_ = true;
-    startup_pull_ = git_repository(workspace_);
-    git_root_ = startup_pull_;
-    if (!startup_pull_.empty()) {
-        git_.restore(window_, startup_pull_);
-        git_.pull(window_, startup_pull_);
-        update_title();
+    git_root_ = git_repository(workspace_);
+    git_.restore(window_, git_root_);
+    pull_workspace(true);
+}
+
+void EditorWindow::pull_workspace(bool startup) {
+    if (!ready_for_git_ || git_root_.empty() || !pull_repository_.empty() || (!startup && git_.syncing(git_root_))) return;
+    const auto repository = git_repository(workspace_);
+    if (!workspace_name_equal(git_root_.native(), repository.native())) {
+        refresh_git_status(true);
+        return;
     }
+    pull_repository_ = repository;
+    git_.pull(window_, pull_repository_);
+    update_title();
 }
 
 void EditorWindow::process_git_results() {
@@ -1672,7 +1692,7 @@ void EditorWindow::process_git_results() {
                 update_title();
             }
             if (pulled) {
-                startup_pull_.clear();
+                if (workspace_name_equal(pull_repository_.native(), result.repository.native())) pull_repository_.clear();
                 update_title();
                 if (result.error.empty()) {
                     const auto current_repo = git_repository(workspace_);
@@ -1726,7 +1746,7 @@ void EditorWindow::refresh_git_status(bool force) {
         update_title();
         force = true;
     }
-    if (force && !git_root_.empty() && !workspace_name_equal(git_root_.native(), startup_pull_.native())) {
+    if (force && !git_root_.empty() && !workspace_name_equal(git_root_.native(), pull_repository_.native())) {
         git_.status(window_, git_root_);
     }
 }
@@ -1776,7 +1796,7 @@ bool EditorWindow::save(bool as) {
     }
     std::error_code path_error;
     const auto absolute = std::filesystem::absolute(path, path_error).lexically_normal();
-    if (!startup_pull_.empty() && !path_error && workspace_relative(startup_pull_, absolute)) {
+    if (!pull_repository_.empty() && !path_error && workspace_relative(pull_repository_, absolute)) {
         MessageBoxW(window_, L"此仓库正在拉取 Git 更新，请在拉取完成后保存。", L"Zort · Git", MB_OK | MB_ICONINFORMATION);
         return false;
     }
@@ -1843,7 +1863,7 @@ bool EditorWindow::save(bool as) {
 
 bool EditorWindow::maybe_save(bool exiting) {
     if (document_.state() == saved_state_) return true;
-    if (exiting && workspace_relative(startup_pull_, path_)) {
+    if (exiting && workspace_relative(pull_repository_, path_)) {
         const auto choice = MessageBoxW(window_, L"Git 正在拉取原文件所在的仓库。是否将当前修改另存为后关闭？",
                                         L"Zort", MB_YESNOCANCEL | MB_ICONQUESTION);
         return choice == IDNO || (choice == IDYES && save(true));

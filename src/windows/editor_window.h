@@ -126,7 +126,7 @@ private:
     bool language_popup_at(float x, float y) const;
     bool open_language_field();
     bool language_has_focus() const;
-    void close_language_field(bool apply, bool focus_editor = false, bool keep_open = false);
+    void close_language_field(bool apply, bool focus_editor = false);
     std::vector<Control> toolbar(const Area&) const;
     D2D1_RECT_F panel_bounds(const Area&) const;
     std::vector<Control> panel_controls(const Area&) const;
@@ -166,7 +166,8 @@ private:
     float row_advance(std::size_t row, bool request_images = false);
     float visible_row_y(std::size_t row);
     Position visual_position(Position position) const;
-    float row_text_top(const Layout& row) const;
+    float row_text_top(const Layout& row, std::size_t index) const;
+    bool first_code_row(std::size_t index) const;
     Layout& layout(std::size_t row, bool request_images = false);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> make_layout(const Projection& projection,
                                                         std::wstring_view text) const;
@@ -192,6 +193,8 @@ private:
     void refresh();
     void update_title();
     void refresh_git_badge();
+    void pull_workspace(bool startup = false);
+    void set_theme(EditorTheme theme);
 
     void reset_view();
     void replace(Position begin, Position end, std::string_view text, std::optional<Selection> result = {});
@@ -241,7 +244,8 @@ private:
     GitTitleState git_title_state_{};
     std::filesystem::path git_root_;
     std::optional<bool> git_clean_;
-    std::filesystem::path startup_pull_;
+    std::filesystem::path pull_repository_;
+    EditorTheme theme_{EditorTheme::native};
     std::wstring last_git_notice_;
     Clock::time_point last_git_notice_at_{};
     Canvas canvas_;
