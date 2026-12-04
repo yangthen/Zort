@@ -842,30 +842,14 @@ struct WinUiShell::State {
             if (const auto panning = control.GetTemplateChild(L"VerticalPanningThumb").try_as<Border>()) {
                 panning.Width(5);
             }
-            const auto root = control.GetTemplateChild(L"Root").try_as<FrameworkElement>();
             const auto thumb = control.GetTemplateChild(L"VerticalThumb").try_as<Thumb>();
-            if (!root || !thumb) return;
+            if (!thumb) return;
             thumb.ApplyTemplate();
             const auto thumb_control = thumb.try_as<IControlProtected>();
             if (!thumb_control) return;
-            const auto shape = thumb_control.GetTemplateChild(L"ThumbVisual").try_as<Shapes::Rectangle>();
-            if (!shape) return;
-
-            for (const auto& group : VisualStateManager::GetVisualStateGroups(root)) {
-                if (group.Name() != L"ConsciousStates") continue;
-                // The transparent stroke masks part of the thumb. Reduce it in the compact state.
-                const auto restyle = [weak = make_weak(shape), expanded_stroke = shape.StrokeThickness()](const VisualState& state) {
-                    if (const auto visual = weak.get()) {
-                        const auto name = state ? state.Name() : hstring{};
-                        const bool expanded = name == L"Expanded" || name == L"ExpandedWithoutAnimation";
-                        visual.StrokeThickness(expanded ? expanded_stroke : 3.0);
-                    }
-                };
-                restyle(group.CurrentState());
-                group.CurrentStateChanged([restyle](const auto&, const VisualStateChangedEventArgs& args) {
-                    restyle(args.NewState());
-                });
-                break;
+            if (const auto shape = thumb_control.GetTemplateChild(L"ThumbVisual").try_as<Shapes::Rectangle>()) {
+                // Keep the transparent inset steady while WinUI animates the thumb width.
+                shape.StrokeThickness(3.0);
             }
         });
         scroll.Scroll([this](auto const&, ScrollEventArgs const& args) {
@@ -995,8 +979,18 @@ struct WinUiShell::State {
         language_input.VerticalAlignment(VerticalAlignment::Top);
         Automation::AutomationProperties::SetName(language_input, L"代码块语言");
         const auto cursor = InputSystemCursor::Create(InputSystemCursorShape::IBeam);
-        language_input.Loaded([cursor](const auto& sender, const RoutedEventArgs&) {
-            set_pointer_cursor(sender.template as<UIElement>(), cursor);
+        language_input.Loaded([cursor](const winrt::Windows::Foundation::IInspectable& sender, const RoutedEventArgs&) {
+            const auto input = sender.as<TextBox>();
+            set_pointer_cursor(input, cursor);
+            input.ApplyTemplate();
+            if (const auto control = input.try_as<IControlProtected>()) {
+                if (const auto button = control.GetTemplateChild(L"DeleteButton").try_as<Button>()) {
+                    // The default template toggles visibility as the text and focus change.
+                    button.Width(0);
+                    button.Opacity(0);
+                    button.IsHitTestVisible(false);
+                }
+            }
         });
         language_input.KeyDown([this](auto const&, const Xaml::Input::KeyRoutedEventArgs& args) {
             using winrt::Windows::System::VirtualKey;
@@ -1136,14 +1130,16 @@ std::pair<UINT, std::filesystem::path> WinUiShell::take_workspace_item_command()
     return std::exchange(state_->requested_workspace_item, {});
 }
 
-void WinUiShell::set_scroll(std::size_t top, std::size_t total, std::size_t page) {
+void WinUiShell::set_scroll(double position, std::size_t total, std::size_t page) {
     const auto remaining = total > page ? total - page : 0;
     state_->scroll.Maximum(static_cast<double>(remaining));
     state_->scroll.ViewportSize(static_cast<double>(page));
     state_->scroll.LargeChange(static_cast<double>(page));
-    state_->scroll.Value(static_cast<double>(top));
+    set_scroll_position(position);
     state_->scroll.Visibility(visible(remaining != 0));
 }
+
+void WinUiShell::set_scroll_position(double position) { state_->scroll.Value(position); }
 
 void WinUiShell::set_view(bool source, bool workspace_visible) {
     state_->source_view.IsChecked(source);
@@ -1178,6 +1174,10 @@ bool WinUiShell::owns_window(HWND window) const {
 
 bool WinUiShell::pre_translate(const MSG& message) const {
     if (!state_->toolbar.window) return false;
+    if (message.message == WM_MOUSEWHEEL && state_->scrollbar.owns(message.hwnd)) {
+        SendMessageW(state_->owner, message.message, message.wParam, message.lParam);
+        return true;
+    }
     if (message.hwnd == state_->owner &&
         ((message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) ||
          (message.message >= WM_IME_STARTCOMPOSITION && message.message <= WM_IME_COMPOSITION))) return false;

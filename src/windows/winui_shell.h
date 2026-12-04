@@ -34,7 +34,8 @@ public:
     void select_file(const std::filesystem::path& relative);
     std::filesystem::path take_file();
     std::pair<UINT, std::filesystem::path> take_workspace_item_command();
-    void set_scroll(std::size_t top, std::size_t total, std::size_t page);
+    void set_scroll(double position, std::size_t total, std::size_t page);
+    void set_scroll_position(double position);
     void set_view(bool source, bool workspace_visible);
     void set_paragraph(unsigned level);
     void toggle_insert();

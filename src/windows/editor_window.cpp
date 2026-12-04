@@ -6,6 +6,7 @@
 #include <wrl/implements.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -20,6 +21,8 @@ constexpr float sidebar_minimum_window_width = 620.0f;
 constexpr float language_popup_gap = 8.0f;
 constexpr UINT_PTR blink_timer = 1;
 constexpr UINT_PTR repair_timer = 2;
+constexpr UINT_PTR wheel_scroll_timer = 5;
+constexpr float wheel_scroll_duration_ms = 145.0f;
 #ifdef ZORT_WINUI
 constexpr UINT_PTR link_hover_timer = 3;
 #endif
@@ -206,6 +209,8 @@ float EditorWindow::body_top() const {
 
 float EditorWindow::first_row_y() const { return body_top() + document_padding_top; }
 
+float EditorWindow::scrolled_row_y() const { return first_row_y() - top_offset_; }
+
 bool EditorWindow::pre_translate(MSG& message) {
     if (language_row_ && message.hwnd == language_field_) {
         if (message.message == WM_KEYDOWN && (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE)) {
@@ -281,7 +286,7 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         }
         return 0;
     case winui_scroll_message:
-        if (static_cast<std::size_t>(wparam) != top_) {
+        if (wheel_scroll_ || top_offset_ > 0.0f || static_cast<std::size_t>(wparam) != top_) {
             close_language_field(true, language_has_focus());
             scroll_to(static_cast<std::size_t>(wparam));
         }
@@ -350,6 +355,7 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         return 0;
     case WM_TIMER:
         if (wparam == git_title_timer) { refresh_git_badge(); return 0; }
+        if (wparam == wheel_scroll_timer) { tick_wheel_scroll(Clock::now()); return 0; }
 #ifdef ZORT_WINUI
         if (wparam == link_hover_timer) { check_link_hover(); return 0; }
 #endif
@@ -366,6 +372,7 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         break;
 #endif
     case WM_KEYDOWN:
+        stop_wheel_scroll();
         close_link_form();
         pressed_link_.reset();
 #ifdef ZORT_WINUI
@@ -380,6 +387,7 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         break;
     case WM_CHAR: character(static_cast<wchar_t>(wparam)); return 0;
     case WM_LBUTTONDOWN: {
+        stop_wheel_scroll();
         const float x = static_cast<float>(GET_X_LPARAM(lparam)) / scale_;
         const float y = static_cast<float>(GET_Y_LPARAM(lparam)) / scale_;
         const auto bounds = area();
@@ -508,18 +516,21 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
         if (panel_open_) return 0;
         close_link_form(true);
         close_language_field(true, language_has_focus());
-        wheel_ += GET_WHEEL_DELTA_WPARAM(wparam);
-        const int step = wheel_ / WHEEL_DELTA;
-        wheel_ %= WHEEL_DELTA;
-        if (step == 0) return 0;
+        const auto delta = GET_WHEEL_DELTA_WPARAM(wparam);
         if (GET_KEYSTATE_WPARAM(wparam) & MK_SHIFT) {
+            stop_wheel_scroll();
+            horizontal_wheel_ += delta;
+            const int step = horizontal_wheel_ / WHEEL_DELTA;
+            horizontal_wheel_ %= WHEEL_DELTA;
+            if (step == 0) return 0;
             horizontal_ = std::max(0.0f, horizontal_ - static_cast<float>(step) * 64.0f);
             refresh();
         } else {
             UINT lines{};
             if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) lines = 3;
-            const auto per_step = lines == WHEEL_PAGESCROLL ? page_rows() : lines;
-            scroll_to(move_rows(top_, -step * scroll_int(per_step), document_.size() - 1));
+            const auto per_step = lines == WHEEL_PAGESCROLL ? std::max(0.0f, area().bottom - first_row_y())
+                                                          : static_cast<float>(lines) * row_height;
+            animate_wheel_scroll(-static_cast<float>(delta) * per_step / WHEEL_DELTA);
         }
         return 0;
     }
@@ -533,18 +544,9 @@ LRESULT EditorWindow::dispatch(HWND window, UINT message, WPARAM wparam, LPARAM 
     case WM_IME_COMPOSITION: read_composition(lparam); return 0;
     case WM_IME_ENDCOMPOSITION: end_composition(); return 0;
     case WM_CLOSE:
-        if (closing_git_) return 0;
         close_link_form(true);
         close_language_field(true);
-        if (maybe_save()) {
-            if (git_.flush()) {
-                closing_git_ = true;
-                update_title();
-                EnableWindow(window_, FALSE);
-            } else {
-                close_window();
-            }
-        }
+        if (maybe_save(true)) close_window();
         return 0;
     case WM_DESTROY:
         git_badge_.close(window_);
@@ -613,7 +615,7 @@ float EditorWindow::row_advance(std::size_t row, bool request_images) {
 }
 
 float EditorWindow::visible_row_y(std::size_t row) {
-    auto y = first_row_y();
+    auto y = scrolled_row_y();
     for (auto index = top_; index < row; ++index) y += row_advance(index);
     return y;
 }
@@ -757,9 +759,10 @@ void EditorWindow::paint_document() {
         context->SetTransform(D2D1::Matrix3x2F::Translation(-static_cast<float>(start_x) / scale_,
                                                            -static_cast<float>(start_y) / scale_));
         context->Clear(paper);
-        context->PushAxisAlignedClip(D2D1::RectF(bounds.sidebar, body_top(), bounds.width, bounds.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        context->PushAxisAlignedClip(D2D1::RectF(bounds.sidebar, first_row_y(), bounds.width, bounds.bottom),
+                                     D2D1_ANTIALIAS_MODE_ALIASED);
         const auto caret = visual_position(selection_.caret);
-        auto y = first_row_y();
+        auto y = scrolled_row_y();
         auto row = top_;
         for (; row < document_.size() && y < bounds.bottom; ++row) {
             const auto height = row_advance(row, true);
@@ -986,7 +989,7 @@ bool EditorWindow::language_has_focus() const {
 bool EditorWindow::draw_language_popup(const Area& bounds, Position caret, std::size_t visible_end) {
     const auto kind = document_.line(caret.row).block.kind;
     const bool editing_language = language_has_focus();
-    if (source_ || panel_open_ || ((!focused_ || GetActiveWindow() != window_) && !editing_language) || closing_git_ ||
+    if (source_ || panel_open_ || wheel_scroll_ || ((!focused_ || GetActiveWindow() != window_) && !editing_language) ||
         (kind != RowKind::code && kind != RowKind::fence_open) || caret.row < top_ || caret.row >= visible_end
 #ifdef ZORT_WINUI
         || link_form_
@@ -1124,7 +1127,7 @@ std::pair<std::size_t, float> EditorWindow::row_at(float y, const Area& bounds) 
     const auto first = first_row_y();
     const auto last = std::max(first, bounds.bottom - 1.0f);
     const auto target = std::clamp(y, first, last);
-    auto top = first;
+    auto top = scrolled_row_y();
     auto row = top_;
     while (row + 1 < document_.size()) {
         const auto height = row_advance(row);
@@ -1171,7 +1174,7 @@ void EditorWindow::close_link_form(bool restore_focus) {
 
 #ifdef ZORT_WINUI
 void EditorWindow::hover_link(float x, float y) {
-    if (!winui_shell_ || language_has_focus() || GetActiveWindow() != window_ ||
+    if (!winui_shell_ || wheel_scroll_ || language_has_focus() || GetActiveWindow() != window_ ||
         (link_form_ && (!link_form_->hovering || winui_shell_->link_has_focus()))) return;
     const auto link = link_at(x, y, area());
     if (!link) return;
@@ -1292,7 +1295,7 @@ void EditorWindow::vertical(int amount, bool extend) {
 }
 
 std::size_t EditorWindow::page_rows() {
-    auto remaining = area().bottom - first_row_y();
+    auto remaining = area().bottom - scrolled_row_y();
     auto row = top_;
     for (; row < document_.size(); ++row) {
         const auto height = row_advance(row);
@@ -1330,6 +1333,7 @@ void EditorWindow::ensure_visible() {
     const auto& row = layout(target.row);
     const auto offset = row.projection.display_offset(target.byte);
     const auto caret = text_caret(row.text.Get(), offset, row.projection.text.size());
+    if (target.row == top_ && top_offset_ > row_text_top(row) + caret.y) scroll_to(target.row);
     const auto bounds = area();
     const auto right_padding = row.projection.kind == RowKind::code ? code_padding : 0.0f;
     const auto width = std::max(1.0f, bounds.right - bounds.left - right_padding);
@@ -1339,12 +1343,15 @@ void EditorWindow::ensure_visible() {
 }
 
 void EditorWindow::update_scroll() {
-    const auto last_page = page_start(document_.size() - 1);
-    const auto page = document_.size() - last_page;
-    top_ = std::min(top_, last_page);
+    scroll_limit_ = page_start(document_.size() - 1);
+    const auto page = document_.size() - scroll_limit_;
+    top_ = std::min(top_, scroll_limit_);
+    if (top_ == scroll_limit_) top_offset_ = 0.0f;
+    else if (top_offset_ > 0.0f) top_offset_ = std::min(top_offset_, row_advance(top_));
 #ifdef ZORT_WINUI
     if (winui_shell_) {
-        winui_shell_->set_scroll(top_, document_.size(), page);
+        const auto partial = top_offset_ > 0.0f ? top_offset_ / row_advance(top_) : 0.0f;
+        winui_shell_->set_scroll(static_cast<double>(top_) + partial, document_.size(), page);
         return;
     }
 #endif
@@ -1354,10 +1361,90 @@ void EditorWindow::update_scroll() {
 }
 
 void EditorWindow::scroll_to(std::size_t row) {
+    stop_wheel_scroll();
     close_link_form(true);
     top_ = row;
+    top_offset_ = 0.0f;
     update_scroll();
     refresh();
+}
+
+void EditorWindow::scroll_by_pixels(float distance) {
+    const auto previous = top_;
+    while (distance > 0.0f && top_ < scroll_limit_) {
+        const auto remaining = row_advance(top_) - top_offset_;
+        if (distance < remaining) {
+            top_offset_ += distance;
+            break;
+        }
+        distance -= remaining;
+        ++top_;
+        top_offset_ = 0.0f;
+    }
+    while (distance < 0.0f) {
+        if (-distance <= top_offset_ || top_ == 0) {
+            top_offset_ = std::max(0.0f, top_offset_ + distance);
+            break;
+        }
+        distance += top_offset_;
+        --top_;
+        top_offset_ = row_advance(top_);
+    }
+
+#ifdef ZORT_WINUI
+    if (winui_shell_) {
+        const auto partial = top_offset_ > 0.0f ? top_offset_ / row_advance(top_) : 0.0f;
+        winui_shell_->set_scroll_position(static_cast<double>(top_) + partial);
+        return;
+    }
+#endif
+    if (top_ != previous) {
+        SCROLLINFO info{sizeof(SCROLLINFO), SIF_POS};
+        info.nPos = scroll_int(top_);
+        SetScrollInfo(window_, SB_VERT, &info, TRUE);
+    }
+}
+
+void EditorWindow::animate_wheel_scroll(float distance) {
+    if (distance == 0.0f) return;
+    const auto now = Clock::now();
+    if (wheel_scroll_) {
+        tick_wheel_scroll(now);
+        if (wheel_scroll_ && std::signbit(wheel_scroll_->distance) == std::signbit(distance)) {
+            distance += wheel_scroll_->distance - wheel_scroll_->applied;
+        }
+    }
+    if ((distance > 0.0f && top_ == scroll_limit_) ||
+        (distance < 0.0f && top_ == 0 && top_offset_ == 0.0f)) return;
+
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    if (!animate || (!wheel_scroll_ && !SetTimer(window_, wheel_scroll_timer, 10, nullptr))) {
+        stop_wheel_scroll();
+        scroll_by_pixels(distance);
+        refresh();
+        return;
+    }
+    wheel_scroll_ = WheelScroll{now, distance};
+}
+
+void EditorWindow::tick_wheel_scroll(Clock::time_point now) {
+    if (!wheel_scroll_) return;
+    auto& motion = *wheel_scroll_;
+    const auto elapsed = std::chrono::duration<float, std::milli>(now - motion.started).count();
+    const auto remaining = 1.0f - std::clamp(elapsed / wheel_scroll_duration_ms, 0.0f, 1.0f);
+    const auto position = motion.distance * (1.0f - remaining * remaining * remaining);
+    scroll_by_pixels(position - motion.applied);
+    motion.applied = position;
+    if (remaining == 0.0f || (motion.distance > 0.0f && top_ == scroll_limit_) ||
+        (motion.distance < 0.0f && top_ == 0 && top_offset_ == 0.0f)) stop_wheel_scroll();
+    refresh();
+}
+
+void EditorWindow::stop_wheel_scroll() {
+    if (!wheel_scroll_) return;
+    KillTimer(window_, wheel_scroll_timer);
+    wheel_scroll_.reset();
 }
 
 void EditorWindow::scroll_window(UINT command_id) {
@@ -1387,7 +1474,6 @@ void EditorWindow::refresh() {
 void EditorWindow::update_title() {
     auto title = path_.empty() ? std::wstring(L"未命名") : path_.filename().wstring();
     if (document_.state() != saved_state_) title += L" *";
-    if (closing_git_) title += L" · 正在完成 Git 操作";
     title += L" — Zort";
     const auto state = git_.syncing(git_root_) ? GitTitleState::syncing :
         !git_clean_ ? GitTitleState::hidden : (*git_clean_ ? GitTitleState::clean : GitTitleState::dirty);
@@ -1405,9 +1491,11 @@ void EditorWindow::refresh_git_badge() {
 }
 
 void EditorWindow::reset_view() {
+    stop_wheel_scroll();
     close_language_field(false);
     close_link_form(true);
     top_ = 0;
+    top_offset_ = 0.0f;
     horizontal_ = 0.0f;
     vertical_x_.reset();
     cache_.clear();
@@ -1567,6 +1655,7 @@ void EditorWindow::open_initial_document(const WindowSession& session, const std
     startup_pull_ = git_repository(workspace_);
     git_root_ = startup_pull_;
     if (!startup_pull_.empty()) {
+        git_.restore(window_, startup_pull_);
         git_.pull(window_, startup_pull_);
         update_title();
     }
@@ -1585,7 +1674,7 @@ void EditorWindow::process_git_results() {
             if (pulled) {
                 startup_pull_.clear();
                 update_title();
-                if (result.error.empty() && !closing_git_) {
+                if (result.error.empty()) {
                     const auto current_repo = git_repository(workspace_);
                     if (workspace_name_equal(current_repo.native(), result.repository.native())) {
                         set_workspace(workspace_);
@@ -1616,21 +1705,23 @@ void EditorWindow::process_git_results() {
             notice += L"仓库：" + result.repository.native();
             if (!result.error.empty()) notice += L"\n\n" + result.error;
             const auto now = Clock::now();
-            if (notice == last_git_notice_ && now - last_git_notice_at_ < std::chrono::seconds(5)) continue;
-            last_git_notice_ = notice;
-            MessageBoxW(window_, notice.c_str(), L"Zort · Git", MB_OK | MB_ICONWARNING);
-            last_git_notice_at_ = Clock::now();
+            if (notice != last_git_notice_ || now - last_git_notice_at_ >= std::chrono::seconds(5)) {
+                last_git_notice_ = notice;
+                MessageBoxW(window_, notice.c_str(), L"Zort · Git", MB_OK | MB_ICONWARNING);
+                last_git_notice_at_ = Clock::now();
+            }
+            if (!result.notice.empty()) DeleteFileW(result.notice.c_str());
         }
     }
     displaying_git_notice_ = false;
-    if (closing_git_ && !git_.flush()) close_window();
 }
 
 void EditorWindow::refresh_git_status(bool force) {
-    if (!ready_for_git_ || closing_git_) return;
+    if (!ready_for_git_) return;
     auto repository = git_repository(workspace_);
     if (!workspace_name_equal(git_root_.native(), repository.native())) {
         git_root_ = std::move(repository);
+        git_.restore(window_, git_root_);
         git_clean_.reset();
         update_title();
         force = true;
@@ -1641,6 +1732,7 @@ void EditorWindow::refresh_git_status(bool force) {
 }
 
 void EditorWindow::close_window() {
+    git_.finish_in_background();
     save_window_session(window_, workspace_, path_, last_maximized_);
 #ifdef ZORT_WINUI
     if (winui_shell_) winui_shell_->close();
@@ -1739,20 +1831,30 @@ bool EditorWindow::save(bool as) {
         const auto repository = git_repository(workspace_);
         if (const auto relative = workspace_relative(repository, absolute)) {
             const auto assets = workspace_relative(repository, workspace_ / image_assets_folder);
-            git_.saved(window_, repository, *relative, assets.value_or(std::filesystem::path{}));
+            if (!git_.saved(window_, repository, *relative, assets.value_or(std::filesystem::path{}))) {
+                MessageBoxW(window_, L"文档已保存。无法记录 Git 待同步任务，请检查 .git/zort-sync 的写入权限。",
+                            L"Zort · Git", MB_OK | MB_ICONWARNING);
+            }
             update_title();
         }
     }
     return true;
 }
 
-bool EditorWindow::maybe_save() {
+bool EditorWindow::maybe_save(bool exiting) {
     if (document_.state() == saved_state_) return true;
+    if (exiting && workspace_relative(startup_pull_, path_)) {
+        const auto choice = MessageBoxW(window_, L"Git 正在拉取原文件所在的仓库。是否将当前修改另存为后关闭？",
+                                        L"Zort", MB_YESNOCANCEL | MB_ICONQUESTION);
+        return choice == IDNO || (choice == IDYES && save(true));
+    }
     const auto choice = MessageBoxW(window_, L"是否保存当前修改？", L"Zort", MB_YESNOCANCEL | MB_ICONQUESTION);
     return choice == IDNO || (choice == IDYES && save(false));
 }
 
 void EditorWindow::toggle_source() {
+    stop_wheel_scroll();
+    top_offset_ = 0.0f;
     source_ = !source_;
     cache_.clear();
     horizontal_ = 0.0f;

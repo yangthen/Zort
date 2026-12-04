@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <iomanip>
 #include <initializer_list>
 #include <memory>
 #include <set>
 #include <span>
+#include <sstream>
 #include <utility>
 
 namespace zort {
@@ -373,13 +375,11 @@ bool commit_asset_cleanup(const Path& git, const Path& repository, const Path& a
     return committed.ok();
 }
 
-std::wstring push_current_branch(const Path& git, const Path& repository) {
-    const auto branch = run_git(git, repository, {L"symbolic-ref", L"--quiet", L"HEAD"});
-    if (!branch.ok()) {
-        return branch.exit_code == 1 && branch.launch_error.empty()
-            ? L"当前处于分离 HEAD 状态。请将提交保留到有上游的分支后手动推送。" : branch.error();
-    }
-    const auto local = to_utf16(std::string_view(branch.text).substr(0, branch.text.find_first_of("\r\n")));
+std::string_view first_line(std::string_view text) {
+    return text.substr(0, text.find_first_of("\r\n"));
+}
+
+std::wstring push_branch(const Path& git, const Path& repository, const std::wstring& local) {
     const auto upstream = run_git(git, repository, {L"for-each-ref", L"--count=1",
         L"--format=%(upstream:remotename)%09%(upstream:remoteref)", local});
     if (!upstream.ok()) return upstream.error();
@@ -397,6 +397,60 @@ std::wstring push_current_branch(const Path& git, const Path& repository) {
     return pushed.ok() ? std::wstring{} : pushed.error();
 }
 
+Path journal_directory(const Path& repository) { return repository / L".git" / L"zort-sync"; }
+
+bool create_journal_directory(const Path& repository) {
+    const auto directory = journal_directory(repository);
+    if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    const auto attrs = GetFileAttributesW(directory.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+Path new_journal(const Path& repository) {
+    if (!create_journal_directory(repository)) return {};
+    GUID id{};
+    wchar_t name[39]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, static_cast<int>(std::size(name)))) return {};
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    const auto timestamp = (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    return journal_directory(repository) / (std::to_wstring(timestamp) + L"-" + name + L".job");
+}
+
+Handle lock_repository(const Path& repository) {
+    if (!create_journal_directory(repository)) return {};
+    const auto lock = journal_directory(repository) / L"worker.lock";
+    const auto deadline = std::chrono::steady_clock::now() + 2min;
+    for (;;) {
+        const auto file = CreateFileW(lock.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) return Handle(file);
+        if (GetLastError() != ERROR_SHARING_VIOLATION || std::chrono::steady_clock::now() >= deadline) return {};
+        std::this_thread::sleep_for(100ms);
+    }
+}
+
+bool valid_relative(const Path& path) {
+    return !path.empty() && !path.has_root_path() && path.has_filename() &&
+           std::ranges::none_of(path, [](const auto& part) { return part == L"." || part == L".."; });
+}
+
+bool branch_ref(std::wstring_view branch) {
+    return branch.starts_with(L"refs/heads/") && branch.size() > 11 &&
+           branch.find_first_of(L" ~^:?*[\\") == branch.npos &&
+           std::ranges::none_of(branch, [](wchar_t ch) { return ch < 32 || ch == 127; });
+}
+
+std::wstring saved_branch(const Path& repository) {
+    auto head = read_file(repository / L".git" / L"HEAD");
+    if (!head) return {};
+    const auto line = first_line(head->bytes);
+    if (!line.starts_with("ref: ")) return {};
+    auto ref = to_utf16(line.substr(5));
+    return branch_ref(ref) ? ref : std::wstring{};
+}
+
+constexpr wchar_t journal_error[] = L"无法记录 Git 同步进度。请检查 .git/zort-sync 目录的权限。";
+
 }  // namespace
 
 Path git_repository(const Path& workspace) {
@@ -412,12 +466,7 @@ Path git_repository(const Path& workspace) {
 }
 
 GitWorkspace::~GitWorkspace() {
-    {
-        const std::lock_guard lock(mutex_);
-        stopping_ = true;
-        flushing_ = true;
-    }
-    wake_.notify_one();
+    finish_in_background();
     if (worker_.joinable()) worker_.join();
 }
 
@@ -425,14 +474,15 @@ void GitWorkspace::pull(HWND owner, const Path& repository) {
     enqueue(owner, {repository, {}, {}, Operation::pull, Clock::now()});
 }
 
-void GitWorkspace::saved(HWND owner, const Path& repository, const Path& relative_file, const Path& relative_assets) {
-    if (relative_file.empty() || relative_file.has_root_path()) return;
-    enqueue(owner, {repository, relative_file, relative_assets, Operation::commit, Clock::now() + 750ms});
+bool GitWorkspace::saved(HWND owner, const Path& repository, const Path& relative_file, const Path& relative_assets) {
+    if (!valid_relative(relative_file) || (!relative_assets.empty() && !valid_relative(relative_assets))) return false;
+    return enqueue(owner, {repository, relative_file, relative_assets, Operation::commit, Clock::now() + 750ms});
 }
 
-void GitWorkspace::cleaned(HWND owner, const Path& repository, const Path& relative_assets, std::vector<Path> removed) {
-    if (relative_assets.empty() || relative_assets.has_root_path() || removed.empty()) return;
-    enqueue(owner, {repository, {}, relative_assets, Operation::cleanup, Clock::now(), std::move(removed)});
+bool GitWorkspace::cleaned(HWND owner, const Path& repository, const Path& relative_assets, std::vector<Path> removed) {
+    if (removed.empty()) return true;
+    if (!valid_relative(relative_assets)) return false;
+    return enqueue(owner, {repository, {}, relative_assets, Operation::cleanup, Clock::now(), std::move(removed)});
 }
 
 void GitWorkspace::status(HWND owner, const Path& repository) {
@@ -448,22 +498,111 @@ bool GitWorkspace::syncing(const Path& repository) {
     });
 }
 
-void GitWorkspace::enqueue(HWND owner, Job job) {
+bool GitWorkspace::write_job(const Job& job) {
+    if (job.journal.empty()) return false;
+    std::wostringstream output;
+    output << L"ZORTSYNC1 " << (job.operation == Operation::cleanup) << L' ' << static_cast<unsigned>(job.phase)
+           << L' ' << job.other_staged << L' ' << std::quoted(job.branch) << L' '
+           << std::quoted(to_utf16(job.starting_head)) << L'\n'
+           << std::quoted(job.file.native()) << L'\n' << std::quoted(job.assets.native()) << L'\n';
+    for (const auto& path : job.removed) output << std::quoted(path.native()) << L'\n';
+    return write_file(job.journal, to_utf8(output.str()), file_stamp(job.journal)) == SaveResult::saved;
+}
+
+bool GitWorkspace::read_job(Job& job) {
+    const auto attrs = GetFileAttributesW(job.journal.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    const auto data = read_file(job.journal);
+    if (!data || data->bytes.find('\0') != data->bytes.npos) return false;
+    std::wistringstream input(to_utf16(data->bytes));
+    std::wstring magic, start, file, assets, removed;
+    unsigned phase{};
+    bool cleanup{};
+    if (!(input >> magic >> cleanup >> phase >> job.other_staged >> std::quoted(job.branch) >> std::quoted(start) >>
+          std::quoted(file) >> std::quoted(assets)) || magic != L"ZORTSYNC1" ||
+        phase > static_cast<unsigned>(Phase::notice) || (!job.branch.empty() && !branch_ref(job.branch))) return false;
+    job.starting_head = to_utf8(start);
+    job.file = std::move(file);
+    job.assets = std::move(assets);
+    job.phase = static_cast<Phase>(phase);
+    job.operation = cleanup ? Operation::cleanup : Operation::commit;
+    if ((!cleanup && !valid_relative(job.file)) || (!job.assets.empty() && !valid_relative(job.assets))) return false;
+    job.removed.clear();
+    const auto folder = job.assets.generic_wstring();
+    while (!(input >> std::ws).eof()) {
+        if (!(input >> std::quoted(removed))) return false;
+        Path path(removed);
+        if (!cleanup || !valid_relative(path) || !is_asset_path(path.generic_wstring(), folder)) return false;
+        job.removed.push_back(std::move(path));
+    }
+    return !cleanup || !job.removed.empty();
+}
+
+void GitWorkspace::start_locked(HWND owner) {
+    owner_ = owner;
+    if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+}
+
+void GitWorkspace::restore(HWND owner, const Path& repository) {
+    if (repository.empty()) return;
+    const auto directory = journal_directory(repository);
+    const auto attributes = GetFileAttributesW(directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    std::vector<Path> journals;
+    std::error_code error;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator entry(directory, error); !error && entry != end; entry.increment(error)) {
+        if (entry->path().extension() == L".job") journals.push_back(entry->path());
+    }
+    std::ranges::sort(journals);
     {
         const std::lock_guard lock(mutex_);
+        if (stopping_) return;
+        for (auto& path : journals) {
+            if (std::ranges::any_of(pending_, [&path](const Job& job) { return job.journal == path; })) continue;
+            Job job{repository, {}, {}, Operation::commit, Clock::now()};
+            job.journal = std::move(path);
+            pending_.push_back(std::move(job));
+        }
+        if (pending_.empty()) return;
+        start_locked(owner);
+    }
+    wake_.notify_one();
+}
+
+bool GitWorkspace::enqueue(HWND owner, Job job) {
+    const bool durable = job.operation == Operation::commit || job.operation == Operation::cleanup;
+    if (durable) job.branch = saved_branch(job.repository);
+    bool persisted = true;
+    {
+        const std::lock_guard lock(mutex_);
+        if (stopping_) return false;
         const auto existing = std::ranges::find_if(pending_, [&job](const Job& next) {
             return next.operation == job.operation &&
                    workspace_name_equal(next.repository.native(), job.repository.native()) &&
-                   workspace_name_equal(next.file.native(), job.file.native());
+                   workspace_name_equal(next.file.native(), job.file.native()) &&
+                   workspace_name_equal(next.assets.native(), job.assets.native()) && next.branch == job.branch;
         });
-        if (existing == pending_.end() || job.operation == Operation::cleanup) pending_.push_back(std::move(job));
-        else {
-            existing->assets = std::move(job.assets);
+        if (existing == pending_.end() || job.operation == Operation::cleanup) {
+            if (durable) {
+                job.journal = new_journal(job.repository);
+                persisted = write_job(job);
+                if (!persisted) job.journal.clear();
+            }
+            pending_.push_back(std::move(job));
+        } else {
             existing->ready = job.ready;
+            if (durable && existing->journal.empty()) {
+                existing->journal = new_journal(existing->repository);
+                persisted = write_job(*existing);
+                if (!persisted) existing->journal.clear();
+            }
         }
-        if (!worker_.joinable()) worker_ = std::thread([this, owner] { run(owner); });
+        start_locked(owner);
     }
     wake_.notify_one();
+    return persisted;
 }
 
 std::vector<GitWorkspace::Result> GitWorkspace::take_results() {
@@ -471,14 +610,92 @@ std::vector<GitWorkspace::Result> GitWorkspace::take_results() {
     return std::exchange(results_, {});
 }
 
-bool GitWorkspace::flush() {
-    const std::lock_guard lock(mutex_);
-    flushing_ = true;
+void GitWorkspace::finish_in_background() {
+    {
+        const std::lock_guard lock(mutex_);
+        owner_ = nullptr;
+        stopping_ = true;
+        std::erase_if(pending_, [](const Job& job) { return job.operation == Operation::status; });
+        results_.clear();
+    }
     wake_.notify_one();
-    return running_ || !pending_.empty() || !results_.empty();
 }
 
-void GitWorkspace::run(HWND owner) {
+void GitWorkspace::sync_job(Job& job, Result& result) {
+    const auto git = git_executable();
+    result.operation = job.operation;
+    result.other_staged = job.other_staged;
+    const auto checkpoint = [&] {
+        if (job.journal.empty() || write_job(job)) return true;
+        result.error = journal_error;
+        return false;
+    };
+
+    if (job.operation == Operation::pull) {
+        const auto pulled = run_git(git, job.repository, {L"pull", L"--ff-only", L"--no-rebase", L"--no-autostash"}, 45s);
+        if (!pulled.ok()) result.error = pulled.error();
+    } else if (job.operation != Operation::status) {
+        if (job.phase == Phase::queued || job.phase == Phase::committing) {
+            const auto branch = run_git(git, job.repository, {L"symbolic-ref", L"--quiet", L"HEAD"});
+            if (job.branch.empty()) {
+                result.error = L"保存时无法确定 Git 分支。请检查仓库的 HEAD 状态。";
+                return;
+            }
+            if (!branch.ok() || to_utf16(first_line(branch.text)) != job.branch) {
+                result.error = !branch.ok() && (branch.exit_code != 1 || !branch.launch_error.empty())
+                    ? branch.error() : L"请切回保存时的分支以恢复提交：" + job.branch.substr(11);
+                return;
+            }
+            const auto head = run_git(git, job.repository, {L"rev-parse", L"--quiet", L"--verify", L"HEAD"});
+            if (!head.ok() && (head.exit_code != 1 || !head.launch_error.empty())) {
+                result.error = head.error();
+                return;
+            }
+            const auto before = first_line(head.text);
+            const bool interrupted_commit = job.phase == Phase::committing && job.starting_head != before;
+            if (job.phase == Phase::queued) {
+                job.phase = Phase::committing;
+                job.starting_head = before;
+                if (!checkpoint()) return;
+            }
+            const auto committed = job.operation == Operation::cleanup
+                ? commit_asset_cleanup(git, job.repository, job.assets, job.removed, result)
+                : commit_file(git, job.repository, job.file, job.assets, result);
+            if (!result.error.empty()) return;
+            job.other_staged = job.other_staged || result.other_staged;
+            if (committed || interrupted_commit) {
+                job.phase = Phase::push;
+                if (!checkpoint()) return;
+            }
+        }
+        if (job.phase == Phase::push) {
+            result.error = push_branch(git, job.repository, job.branch);
+            if (!result.error.empty()) {
+                result.operation = Operation::push;
+                return;
+            }
+        }
+
+        result.other_staged = job.other_staged;
+        if (job.other_staged) {
+            if (job.phase != Phase::notice) {
+                job.phase = Phase::notice;
+                if (!checkpoint()) return;
+            }
+            result.notice = job.journal;
+        } else if (!job.journal.empty() && !DeleteFileW(job.journal.c_str())) {
+            result.error = journal_error;
+        }
+    }
+
+    if (result.error.empty() || (job.operation == Operation::pull && !git.empty())) {
+        const auto status = run_git(git, job.repository, {L"status", L"--porcelain=v1", L"--untracked-files=normal"});
+        result.clean = status.ok() && status.text.empty();
+        if (!status.ok() && result.error.empty()) result.error = status.error();
+    }
+}
+
+void GitWorkspace::run() {
     std::unique_lock lock(mutex_);
     for (;;) {
         if (pending_.empty()) {
@@ -488,46 +705,43 @@ void GitWorkspace::run(HWND owner) {
         }
         const auto next = std::ranges::min_element(pending_, {}, &Job::ready);
         const auto ready = next->ready;
-        if (!flushing_ && ready > Clock::now()) {
+        if (!stopping_ && ready > Clock::now()) {
             wake_.wait_until(lock, ready);
             continue;
         }
         auto job = std::move(*next);
         pending_.erase(next);
-        running_ = true;
         if (job.operation != Operation::status) active_sync_ = job.repository;
         lock.unlock();
 
-        const auto git = git_executable();
         Result result{job.repository, job.operation, {}};
         std::error_code check;
         if (!std::filesystem::is_directory(job.repository / L".git", check)) {
             result.error = L"找不到仓库的 .git 目录。";
+        } else if (job.operation == Operation::status) {
+            sync_job(job, result);
+        } else if (const auto repository_lock = lock_repository(job.repository)) {
+            if (job.journal.empty()) {
+                sync_job(job, result);
+            } else if (read_job(job)) {
+                sync_job(job, result);
+            } else if (GetFileAttributesW(job.journal.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                       GetLastError() == ERROR_FILE_NOT_FOUND) {
+                job.operation = Operation::status;
+                sync_job(job, result);
+            } else {
+                result.error = L"无法读取 Git 待同步任务：" + job.journal.native();
+            }
         } else {
-            if (job.operation == Operation::pull) {
-                const auto output = run_git(git, job.repository, {L"pull", L"--ff-only", L"--no-rebase", L"--no-autostash"}, 45s);
-                if (!output.ok()) result.error = output.error();
-            } else if (job.operation == Operation::commit || job.operation == Operation::cleanup) {
-                const auto committed = job.operation == Operation::cleanup
-                    ? commit_asset_cleanup(git, job.repository, job.assets, job.removed, result)
-                    : commit_file(git, job.repository, job.file, job.assets, result);
-                if (committed) {
-                    result.error = push_current_branch(git, job.repository);
-                    if (!result.error.empty()) result.operation = Operation::push;
-                }
-            }
-            if (result.error.empty() || (job.operation == Operation::pull && !git.empty())) {
-                const auto status = run_git(git, job.repository, {L"status", L"--porcelain=v1", L"--untracked-files=normal"});
-                result.clean = status.ok() && status.text.empty();
-                if (!status.ok() && result.error.empty()) result.error = status.error();
-            }
+            result.error = L"无法取得 Git 同步队列的锁。请检查 .git/zort-sync 目录。";
         }
 
         lock.lock();
-        running_ = false;
         active_sync_.clear();
-        results_.push_back(std::move(result));
-        if (!stopping_) PostMessageW(owner, git_ready_message, 0, 0);
+        if (!stopping_) {
+            results_.push_back(std::move(result));
+            if (owner_) PostMessageW(owner_, git_ready_message, 0, 0);
+        }
     }
 }
 

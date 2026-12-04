@@ -106,6 +106,7 @@ private:
     bool using_winui_shell() const;
     float body_top() const;
     float first_row_y() const;
+    float scrolled_row_y() const;
     void command(UINT id);
     bool key_down(WPARAM key);
     void character(wchar_t ch);
@@ -181,6 +182,10 @@ private:
     void ensure_visible();
     void update_scroll();
     void scroll_to(std::size_t first);
+    void scroll_by_pixels(float distance);
+    void animate_wheel_scroll(float distance);
+    void tick_wheel_scroll(Clock::time_point now);
+    void stop_wheel_scroll();
     void scroll_window(UINT command);
     std::size_t page_rows();
     std::size_t page_start(std::size_t last);
@@ -200,7 +205,7 @@ private:
     bool prepare_image_links(const std::filesystem::path& destination, std::string& bytes,
                              std::vector<std::filesystem::path>& copies, Selection& selection) const;
     bool load(const std::filesystem::path& path, FileOpen mode = FileOpen::explicit_request);
-    bool maybe_save();
+    bool maybe_save(bool exiting = false);
     bool save(bool as);
     void process_git_results();
     void refresh_git_status(bool force = false);
@@ -263,9 +268,17 @@ private:
     std::optional<float> vertical_x_;
     std::size_t composition_cursor_{};
     std::size_t top_{};
+    std::size_t scroll_limit_{};
+    float top_offset_{};
+    struct WheelScroll {
+        Clock::time_point started;
+        float distance;
+        float applied{};
+    };
+    std::optional<WheelScroll> wheel_scroll_;
     float horizontal_{};
     float scale_{1.0f};
-    int wheel_{};
+    int horizontal_wheel_{};
     wchar_t high_surrogate_{};
     bool source_{};
     bool focused_{};
@@ -281,7 +294,6 @@ private:
     std::optional<float> sidebar_width_;
     std::optional<float> sidebar_drag_offset_;
     bool last_maximized_{};
-    bool closing_git_{};
     bool displaying_git_notice_{};
     bool ready_for_git_{};
     bool tree_sync_{};

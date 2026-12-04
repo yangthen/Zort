@@ -357,7 +357,7 @@ void EditorWindow::cleanup_workspace_images() {
         MessageBoxW(window_, L"请先打开一个工作区文件夹。", title, MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (closing_git_ || !startup_pull_.empty()) {
+    if (!startup_pull_.empty()) {
         MessageBoxW(window_, L"请等待 Git 同步完成后再清理图片。", title, MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -410,7 +410,10 @@ void EditorWindow::cleanup_workspace_images() {
             if (!item_is_missing(path)) continue;
             if (auto relative = workspace_relative(repository, path)) deleted.push_back(std::move(*relative));
         }
-        git_.cleaned(window_, repository, *relative_assets, std::move(deleted));
+        if (!git_.cleaned(window_, repository, *relative_assets, std::move(deleted))) {
+            MessageBoxW(window_, L"图片清理已执行。无法记录 Git 待同步任务，请检查 .git/zort-sync 的写入权限。",
+                        L"Zort · Git", MB_OK | MB_ICONWARNING);
+        }
         update_title();
     }
     if (FAILED(recycled) && recycled != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
@@ -544,7 +547,7 @@ void EditorWindow::toggle_task(std::size_t row) {
 }
 
 void EditorWindow::workspace_item_command(UINT id, std::filesystem::path target) {
-    if (target.empty() || workspace_.empty() || closing_git_) return;
+    if (target.empty() || workspace_.empty()) return;
     close_language_field(true);
     close_link_form(true);
 

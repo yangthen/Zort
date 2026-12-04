@@ -369,16 +369,17 @@ void EditorWindow::draw_code_text(Layout& row, std::size_t index, float x, float
     }
     if (row.code_state != state || row.code_device != device) {
         row.text->SetDrawingEffect(nullptr, {0, static_cast<UINT32>(row.projection.text.size())});
-        constexpr D2D1_COLOR_F palette[]{
-            {.42f, .21f, .66f, 1}, // Keyword
-            {.59f, .19f, .16f, 1}, // String, character and regular expression
-            {.11f, .37f, .62f, 1}, // Number
-            {.24f, .38f, .29f, 1}, // Comment
-            {.54f, .28f, .11f, 1}, // Directive
-            {.02f, .32f, .68f, 1}, // Function or method
-            {.08f, .38f, .42f, 1}, // Variable or parameter
-            {.29f, .32f, .50f, 1}, // Property or object key
-            {.57f, .31f, .05f, 1}, // JavaScript built-in or web API
+        // GitHub Light colors from https://github.com/highlightjs/highlight.js/blob/main/src/styles/github.css
+        constexpr UINT32 palette[]{
+            0xD73A49, // Keyword
+            0x032F62, // String, character and regular expression
+            0x005CC5, // Number
+            0x6A737D, // Comment
+            0x005CC5, // Directive
+            0x6F42C1, // Function or method
+            0x005CC5, // Variable or parameter
+            0x22863A, // Property or object key, using the theme's tag green
+            0xE36209, // Built-in or web API
         };
         static_assert(std::size(palette) == static_cast<std::size_t>(CodeColor::count) - 1);
         const auto& line = document_.line(index);
@@ -390,7 +391,7 @@ void EditorWindow::draw_code_text(Layout& row, std::size_t index, float x, float
             if (color != CodeColor::plain) {
                 const auto i = static_cast<std::size_t>(color) - 1;
                 auto& brush = code_brushes_[i];
-                if (!brush) ctx->CreateSolidColorBrush(palette[i], brush.GetAddressOf());
+                if (!brush) ctx->CreateSolidColorBrush(D2D1::ColorF(palette[i]), brush.GetAddressOf());
                 const auto first = row.projection.display_offset(line.block.content_begin + start);
                 const auto last = row.projection.display_offset(line.block.content_begin + end);
                 if (brush && first < last) {
@@ -403,7 +404,8 @@ void EditorWindow::draw_code_text(Layout& row, std::size_t index, float x, float
         row.code_state = state;
         row.code_device = device;
     }
-    ctx->DrawTextLayout({x, y}, row.text.Get(), canvas_.brush(ink), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    ctx->DrawTextLayout({x, y}, row.text.Get(), canvas_.brush(D2D1::ColorF(0x24292e)),
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
 void EditorWindow::draw_styled_text(const Layout& row, float x, float y) {
