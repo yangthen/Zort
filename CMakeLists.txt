@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Zort VERSION 0.1.0 LANGUAGES CXX)
+project(Zort VERSION 0.1.1 LANGUAGES CXX)
 
 set(lexilla_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lexilla")
 add_library(zort_lexilla STATIC
@@ -52,6 +52,11 @@ target_link_libraries(zort_core PRIVATE zort_lexilla)
 option(ZORT_WINUI "Build the experimental WinUI 3 window controls" OFF)
 if(WIN32)
     enable_language(RC)
+    file(CONFIGURE OUTPUT zort_version.h CONTENT [=[
+#pragma once
+#define ZORT_VERSION_NUMERIC @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+#define ZORT_VERSION_STRING "@PROJECT_VERSION@"
+]=] @ONLY)
     add_executable(Zort WIN32
         src/windows/main.cpp
         src/windows/editor_window.cpp
@@ -67,7 +72,7 @@ if(WIN32)
     )
     target_link_libraries(Zort PRIVATE zort_core d2d1 dwrite d3d11 dxgi comdlg32 imm32 shell32 user32 gdi32 comctl32 ole32 uuid advapi32 windowscodecs)
     target_compile_definitions(Zort PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_include_directories(Zort PRIVATE src/windows/resources)
+    target_include_directories(Zort PRIVATE src/windows/resources "${CMAKE_CURRENT_BINARY_DIR}")
     if(ZORT_WINUI)
         if(NOT CMAKE_GENERATOR MATCHES "^Visual Studio" OR NOT CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
             message(FATAL_ERROR "ZORT_WINUI requires a Visual Studio x64 generator for the Windows App SDK NuGet targets.")

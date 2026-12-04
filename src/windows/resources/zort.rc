@@ -1,8 +1,33 @@
 #pragma code_page(65001)
 #include <windows.h>
 #include "resource.h"
+#include "zort_version.h"
 
 IDI_ZORT ICON "zort.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION ZORT_VERSION_NUMERIC
+PRODUCTVERSION ZORT_VERSION_NUMERIC
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Zort"
+            VALUE "FileVersion", ZORT_VERSION_STRING
+            VALUE "OriginalFilename", "Zort.exe"
+            VALUE "ProductName", "Zort"
+            VALUE "ProductVersion", ZORT_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
 
 IDD_RENAME_WORKSPACE_ITEM DIALOGEX 0, 0, 250, 61
 STYLE DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
